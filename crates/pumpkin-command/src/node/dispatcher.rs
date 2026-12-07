@@ -111,6 +111,15 @@ impl<S: CommandSource> CommandDispatcher<S> {
         name.to_ascii_lowercase()
     }
 
+    /// Rounds a byte index down to the nearest UTF-8 character boundary.
+    fn char_boundary_before(text: &str, index: usize) -> usize {
+        let mut index = index.min(text.len());
+        while index > 0 && !text.is_char_boundary(index) {
+            index -= 1;
+        }
+        index
+    }
+
     /// Turns a command off. A disabled command's primary name is recorded here
     /// so that it can no longer be executed, listed, or suggested, regardless of
     /// which internal dispatcher it lives on.
@@ -556,7 +565,11 @@ impl<S: CommandSource> CommandDispatcher<S> {
         source.send_message(error.message.color(Color::Named(NamedColor::Red)));
 
         if let Some(context) = error.context {
-            let i = context.input.len().min(context.cursor);
+            // A cursor is a byte position, but it and the window before it can
+            // land inside a multi-byte character (command input is untrusted).
+            // Round both down so the error text can be sliced safely.
+            let i = Self::char_boundary_before(&context.input, context.cursor);
+            let start = Self::char_boundary_before(&context.input, i.saturating_sub(10));
 
             let mut error_text = TextComponent::empty()
                 .color(Color::Named(NamedColor::Gray))
@@ -564,11 +577,9 @@ impl<S: CommandSource> CommandDispatcher<S> {
                     command: format!("/{command}").into(),
                 });
 
-            if i > 10 {
+            if start > 0 {
                 error_text = error_text.add_text("...");
             }
-
-            let start = i.saturating_sub(10);
 
             let command_snippet = &context.input[start..i];
             error_text = error_text.add_text(command_snippet.to_owned());
