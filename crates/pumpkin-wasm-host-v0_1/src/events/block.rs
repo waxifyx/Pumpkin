@@ -335,6 +335,14 @@ impl ToFromWasmEvent for BlockFormEvent {
         })
     }
 
+    fn apply_wasm_event(&mut self, event: Event, state: &mut PluginHostState) {
+        cleanup_event(&event, state);
+        if let Event::BlockFormEvent(data) = event {
+            self.block_pos = from_wasm_block_position(data.block_pos);
+            self.cancelled = data.cancelled;
+        }
+    }
+
     fn from_wasm_event(event: Event, _state: &mut PluginHostState) -> Self {
         match event {
             Event::BlockFormEvent(data) => Self {
