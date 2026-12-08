@@ -270,6 +270,28 @@ impl ToFromWasmEvent for BlockDamageEvent {
         })
     }
 
+    fn apply_wasm_event(&mut self, event: Event, state: &mut PluginHostState) {
+        // Adopt the returned player (same as from_wasm_event) before cleanup:
+        // consume removes the handle, and cleanup's discard ignores the
+        // already-removed handle, so there is no double-delete. Native block
+        // has no WIT representation and is preserved.
+        match &event {
+            Event::BlockDamageEvent(data) => {
+                self.player = consume_player(state, &data.player);
+            }
+            _ => panic!("unexpected event type"),
+        }
+        cleanup_event(&event, state);
+        match event {
+            Event::BlockDamageEvent(data) => {
+                self.block_pos = from_wasm_block_position(data.block_pos);
+                self.insta_break = data.insta_break;
+                self.cancelled = data.cancelled;
+            }
+            _ => panic!("unexpected event type"),
+        }
+    }
+
     fn from_wasm_event(event: Event, state: &mut PluginHostState) -> Self {
         match event {
             Event::BlockDamageEvent(data) => Self {
