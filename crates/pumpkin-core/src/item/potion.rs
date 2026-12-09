@@ -1,6 +1,8 @@
 use crate::entity::living::{EffectSource, LivingEntity};
 use pumpkin_data::effect::StatusEffect;
+use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
+use pumpkin_data::potion::Potion;
 
 /// Utilities for reading potion contents from an `ItemStack` and applying effects.
 pub struct PotionContents;
@@ -128,6 +130,45 @@ impl PotionContents {
         }
 
         Vec::new()
+    }
+
+    /// Whether `stack` is a drinkable, splash, or lingering potion whose named
+    /// vanilla variant is banned for possession by §26 of
+    /// `docs/design/reference/lux.md`.
+    ///
+    /// Only the named harming, poison, turtle master, and slowness variants match;
+    /// potions carrying only unrelated custom effects do not.
+    #[must_use]
+    pub fn is_banned_potion_variant(stack: &ItemStack) -> bool {
+        // Base, long, and strong forms of the four banned potions. Harming has no
+        // long form, so it is absent here.
+        const BANNED_IDS: &[u8] = &[
+            Potion::HARMING.id,
+            Potion::STRONG_HARMING.id,
+            Potion::POISON.id,
+            Potion::LONG_POISON.id,
+            Potion::STRONG_POISON.id,
+            Potion::TURTLE_MASTER.id,
+            Potion::LONG_TURTLE_MASTER.id,
+            Potion::STRONG_TURTLE_MASTER.id,
+            Potion::SLOWNESS.id,
+            Potion::LONG_SLOWNESS.id,
+            Potion::STRONG_SLOWNESS.id,
+        ];
+
+        if stack.item != &Item::POTION
+            && stack.item != &Item::SPLASH_POTION
+            && stack.item != &Item::LINGERING_POTION
+        {
+            return false;
+        }
+
+        stack
+            .get_data_component::<pumpkin_data::data_component_impl::PotionContentsImpl>()
+            .and_then(|contents| contents.potion_id)
+            .and_then(|id| u8::try_from(id).ok())
+            .and_then(Potion::from_id)
+            .is_some_and(|potion| BANNED_IDS.contains(&potion.id))
     }
 
     /// Apply instant or duration effects to a target living entity.
