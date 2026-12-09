@@ -33,6 +33,7 @@ use std::sync::{
 
 use super::{Entity, EntityBase, living::LivingEntity, player::Player};
 use crate::block::blocks::bubble_column::SURFACE_UPWARD_ACCELERATION;
+use crate::item::potion::PotionContents;
 use crate::world::entity_islands::{self, AuditedReach};
 
 pub struct ItemEntity {
@@ -795,6 +796,18 @@ impl EntityBase for ItemEntity {
             return;
         }
 
+        // Opt-in: refuse a banned top-level potion before the pickup event and any
+        // inventory change, leaving it on the ground. Nested containers are not scanned.
+        let deny_banned_potion_pickup = {
+            let world = self.entity.world.load();
+            world.server.upgrade().is_some_and(|server| {
+                server
+                    .advanced_config
+                    .restrictions
+                    .deny_banned_potion_pickup
+            })
+        };
+
         // No event while the pickup cannot happen, this runs every tick of contact.
         let (item_name, count) = {
             let stack = self
@@ -803,6 +816,9 @@ impl EntityBase for ItemEntity {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if stack.is_empty() || !(player.is_creative() || player.inventory.can_hold_any(&stack))
             {
+                return;
+            }
+            if deny_banned_potion_pickup && PotionContents::is_banned_potion_variant(&stack) {
                 return;
             }
             (stack.item.registry_key.to_string(), stack.item_count)

@@ -42,6 +42,20 @@ pub struct RestrictionsConfig {
     /// [`Self::deny_banned_potion_use`] and [`Self::remove_banned_potions_on_login`].
     #[toml(default = Self::default().deny_banned_potion_brewing)]
     pub deny_banned_potion_brewing: bool,
+
+    /// Whether to deny a player's direct pickup of a ground item whose top-level
+    /// stack is a prohibited named potion variant.
+    ///
+    /// The item is left on the ground: no pickup event fires and the inventory is
+    /// not changed, so nothing is granted, consumed, or voided. Only the top-level
+    /// stack of an item entity is checked. Potions nested inside a carried
+    /// container (such as a shulker box or bundle), potions already in an
+    /// inventory, and potions obtained by other means are not covered. This is
+    /// separate from [`Self::deny_banned_potion_use`],
+    /// [`Self::deny_banned_potion_brewing`] and
+    /// [`Self::remove_banned_potions_on_login`]; none of them implies another.
+    #[toml(default = Self::default().deny_banned_potion_pickup)]
+    pub deny_banned_potion_pickup: bool,
 }
 
 impl Default for RestrictionsConfig {
@@ -50,6 +64,7 @@ impl Default for RestrictionsConfig {
             remove_banned_potions_on_login: false,
             deny_banned_potion_use: false,
             deny_banned_potion_brewing: false,
+            deny_banned_potion_pickup: false,
         }
     }
 }
