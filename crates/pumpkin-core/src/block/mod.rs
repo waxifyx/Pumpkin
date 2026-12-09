@@ -503,11 +503,10 @@ pub struct BlockEvent {
     pub data: u8,
 }
 
-/// Rolls the block's loot table and fires `BlockDropItemEvent`, without spawning anything.
-pub fn collect_loot(
+/// Rolls the block's loot table without the drop event or spawning anything.
+pub fn roll_loot(
     world: &Arc<World>,
     block: &Block,
-    pos: &BlockPos,
     params: &LootContextParameters,
 ) -> Vec<ItemStack> {
     let Some(loot_table) = block.loot_table.and_then(|key| world.get_loot_table(key)) else {
@@ -525,7 +524,11 @@ pub fn collect_loot(
         ),
         ..params.clone()
     };
-    let items = crate::world::loot::generate_loot_from_handle(&loot_table, seed, &params);
+    crate::world::loot::generate_loot_from_handle(&loot_table, seed, &params)
+}
+
+/// Fires `BlockDropItemEvent` for rolled stacks. Returns the stacks that should spawn.
+fn accept_loot(world: &Arc<World>, pos: &BlockPos, items: Vec<ItemStack>) -> Vec<ItemStack> {
     if items.is_empty() {
         return items;
     }
@@ -543,10 +546,21 @@ pub fn collect_loot(
     if event.cancelled {
         return Vec::new();
     }
+    event.items
+}
 
-    let block_entity = world.get_block_entity(pos);
-    let mut items = event.items;
-    if let Some(block_entity) = &block_entity {
+/// Rolls the block's loot table and fires `BlockDropItemEvent`, moving block entity contents
+/// onto the stacks of the broken block, without spawning anything.
+pub fn collect_loot(
+    world: &Arc<World>,
+    block: &Block,
+    pos: &BlockPos,
+    params: &LootContextParameters,
+) -> Vec<ItemStack> {
+    let mut items = accept_loot(world, pos, roll_loot(world, block, params));
+    if !items.is_empty()
+        && let Some(block_entity) = world.get_block_entity(pos)
+    {
         for stack in &mut items {
             if Block::from_item_id(stack.item.id) == Some(block) {
                 block_entity.collect_item_components(stack);
@@ -556,26 +570,32 @@ pub fn collect_loot(
     items
 }
 
-pub fn drop_loot(
+/// Fires the drop event for `rolled` stacks and spawns the ones it keeps.
+///
+/// For drops rolled before the block was removed: the position can hold a container placed
+/// since, so no block entity contents are copied onto the stacks.
+pub fn emit_loot(world: &Arc<World>, pos: &BlockPos, rolled: Vec<ItemStack>) {
+    for stack in accept_loot(world, pos, rolled) {
+        world.drop_stack(pos, stack);
+    }
+}
+
+/// Spawns the block's experience, unless the tool has silk touch.
+pub fn drop_loot_experience(
     world: &Arc<World>,
     block: &Block,
     pos: &BlockPos,
-    experience: bool,
     params: &LootContextParameters,
 ) {
-    for stack in collect_loot(world, block, pos, params) {
-        world.drop_stack(pos, stack);
-    }
-
     let has_silk_touch = params.tool.as_ref().is_some_and(|tool| {
         pumpkin_data::Enchantment::from_name("silk_touch")
             .is_some_and(|e| tool.get_enchantment_level(e) > 0)
     });
+    if has_silk_touch {
+        return;
+    }
 
-    if experience
-        && !has_silk_touch
-        && let Some(experience) = &block.experience
-    {
+    if let Some(experience) = &block.experience {
         let mut random = RandomGenerator::Xoroshiro(Xoroshiro::from_seed(get_seed()));
         let amount = experience.experience.get(&mut random);
         if amount > 0 {
@@ -591,6 +611,22 @@ pub fn drop_loot(
                 ExperienceOrbEntity::spawn(world, pos.to_f64(), event.exp as u32);
             }
         }
+    }
+}
+
+pub fn drop_loot(
+    world: &Arc<World>,
+    block: &Block,
+    pos: &BlockPos,
+    experience: bool,
+    params: &LootContextParameters,
+) {
+    for stack in collect_loot(world, block, pos, params) {
+        world.drop_stack(pos, stack);
+    }
+
+    if experience {
+        drop_loot_experience(world, block, pos, params);
     }
 }
 

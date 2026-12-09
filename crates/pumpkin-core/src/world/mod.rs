@@ -6628,25 +6628,65 @@ impl World {
             || tool
                 .as_ref()
                 .is_none_or(|stack| stack.is_correct_for_drops(broken_block));
+        let drops = !flags.contains(BlockFlags::SKIP_DROPS) && can_harvest;
+        let params = crate::world::loot::LootContextParameters {
+            world: Some(self),
+            tool: tool.filter(|item| !item.is_empty()),
+            block_state: Some(broken_block_state),
+            position: Some(position.to_f64()),
+            ..Default::default()
+        };
 
-        if !flags.contains(BlockFlags::SKIP_DROPS) && can_harvest {
-            let params = crate::world::loot::LootContextParameters {
-                world: Some(self),
-                tool: tool.filter(|item| !item.is_empty()),
-                block_state: Some(broken_block_state),
-                position: Some(position.to_f64()),
-                ..Default::default()
+        // Blocks without a block entity claim the cell before the write below and emit their
+        // drops after the callbacks, so a break that still observes the same state cannot
+        // also drop. Blocks with a block entity keep the order below instead, so a drop
+        // callback cannot lose or duplicate their contents; two breaks of such a cell can
+        // both drop.
+        let no_block_entity = broken_block.default_state.block_entity_type == u16::MAX;
+        let (broken_state_id, new_state_id) = if no_block_entity {
+            // Level.destroyBlock: the fluid's legacy block, air when empty, taken from
+            // the state observed above.
+            let replacement = Fluid::fluid_state_of(broken_block_state.id)
+                .1
+                .block_state_id;
+            // Loot conditions read the world around the cell, so the roll runs before the
+            // claim writes anything.
+            let rolled = if drops {
+                crate::block::roll_loot(self, broken_block, &params)
+            } else {
+                Vec::new()
             };
-            crate::block::drop_loot(self, broken_block, position, true, &params);
-        }
+            let Some(previous) = self.write_block_state_if(position, replacement, |current| {
+                current == broken_block_state.id
+            }) else {
+                return false;
+            };
+            flags.insert(BlockFlags::SKIP_DROPS);
+            // Callbacks before the drop event: whatever it places here then no longer
+            // meets the replaced-block callbacks, which break a partner half.
+            let broken_state_id = self.on_block_state_set(position, previous, replacement, flags);
+            if drops {
+                crate::block::emit_loot(self, position, rolled);
+                crate::block::drop_loot_experience(self, broken_block, position, &params);
+            }
+            (broken_state_id, replacement)
+        } else {
+            if drops {
+                crate::block::drop_loot(self, broken_block, position, true, &params);
+            }
 
-        flags.insert(BlockFlags::SKIP_DROPS);
-        // Level.destroyBlock: the fluid's legacy block, air when empty
-        let new_state_id = Fluid::fluid_state_of(self.get_block_state_id(position))
-            .1
-            .block_state_id;
+            flags.insert(BlockFlags::SKIP_DROPS);
+            // Level.destroyBlock: the fluid's legacy block, air when empty.
+            let replacement = Fluid::fluid_state_of(self.get_block_state_id(position))
+                .1
+                .block_state_id;
 
-        let broken_state_id = self.set_block_state(position, new_state_id, flags);
+            (
+                self.set_block_state(position, replacement, flags),
+                replacement,
+            )
+        };
+
         let broken_block = Block::from_state_id(broken_state_id);
         if trigger_effect
             && !broken_block.is_air()
