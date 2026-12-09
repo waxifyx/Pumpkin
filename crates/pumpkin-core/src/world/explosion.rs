@@ -909,6 +909,12 @@ impl<'a> Explosion<'a> {
                     // Vanilla `interactWithBlocks` reads the live state.
                     let block = world.get_block(pos);
                     if let Some(pumpkin_block) = world.block_registry.get_pumpkin_block(block.id) {
+                        // A protected cell keeps its block: no permit, so the trigger
+                        // callback is skipped. The permit makes a registration covering
+                        // this cell fail until the callback returns.
+                        let Some(_break_permit) = world.acquire_break_permit(pos) else {
+                            continue;
+                        };
                         pumpkin_block.explode(ExplodeArgs {
                             world,
                             block,
@@ -952,6 +958,13 @@ impl<'a> Explosion<'a> {
                     if state.is_air() {
                         continue;
                     }
+                    // A protected cell keeps its block, its loot and its explode callback.
+                    // Reserving before the loot read makes a registration covering this cell
+                    // fail until every effect below has finished; the permit drops at the end
+                    // of this iteration, so no lock is held across the callback.
+                    let Some(_break_permit) = world.acquire_break_permit(pos) else {
+                        continue;
+                    };
                     let pumpkin_block = world.block_registry.get_pumpkin_block(block.id);
 
                     // TODO vanilla `onExplosionHit`: blocks drop XP (`spawnAfterBreak`) when the indirect source is a player.
