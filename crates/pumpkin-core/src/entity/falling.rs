@@ -88,6 +88,10 @@ impl FallingEntity {
         position: BlockPos,
         block_state: BlockStateId,
     ) -> Option<Arc<Self>> {
+        // The source cell is cleared and an entity spawned below. Reserve it
+        // first so a registration covering it cannot complete mid-spawn.
+        let _break_permit = world.acquire_break_permit(&position)?;
+
         let block = Block::from_state_id(block_state);
         // Vanilla copies the state with `WATERLOGGED` cleared onto the entity.
         // `None` means the state has no water to clear.
