@@ -75,6 +75,18 @@ pub struct RestrictionsConfig {
     /// [`Self::remove_banned_potions_on_login`]; none of them implies another.
     #[toml(default = Self::default().deny_banned_potion_creative_slot)]
     pub deny_banned_potion_creative_slot: bool,
+    /// Whether bare `/nc` toggles a player's plain chat to the nation chat endpoint.
+    ///
+    /// Disabled by default, and Java edition only. When enabled, bare `/nc` flips a
+    /// per-player session flag with on/off feedback, and while it is on the player's
+    /// validated chat lines are sent to the registered `lux-nations-internal-chat`
+    /// command instead of public chat. The toggle refuses to turn on while the
+    /// endpoint is missing, or the endpoint or the `nc` command is disabled or
+    /// inactive; an already-on player whose routing becomes unavailable gets a
+    /// notice and the line is dropped, never broadcast publicly. Turning the toggle
+    /// off always works. `/nc <message>` and chat reports are unaffected.
+    #[toml(default = Self::default().enable_nation_chat_toggle)]
+    pub enable_nation_chat_toggle: bool,
 }
 
 impl Default for RestrictionsConfig {
@@ -85,6 +97,7 @@ impl Default for RestrictionsConfig {
             deny_banned_potion_brewing: false,
             deny_banned_potion_pickup: false,
             deny_banned_potion_creative_slot: false,
+            enable_nation_chat_toggle: false,
         }
     }
 }

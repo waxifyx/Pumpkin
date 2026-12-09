@@ -1,6 +1,7 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
 use pumpkin_data::world::RAW;
+use pumpkin_util::translation::Locale;
 
 impl JavaClient {
     pub async fn handle_chat_message(
@@ -37,6 +38,29 @@ impl JavaClient {
         }
 
         if player.check_chat_spam(server, crate::entity::player::SpamType::Chat) {
+            return;
+        }
+
+        if player
+            .nation_chat_enabled
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            // The line is already validated and rate-limited. When routing is unavailable
+            // (missing, disabled or inactive endpoint, or a disabled `nc`), notice the sender and
+            // drop the line: it is nation-only text and must never go public.
+            if Self::nation_chat_routing_available(server) {
+                server.command_dispatcher.load().handle_command(
+                    &player.get_command_source(server),
+                    &format!("{} {}", Self::NATION_CHAT_ENDPOINT, chat_message.message),
+                );
+            } else {
+                let locale: Locale = player.config.load().locale.parse().unwrap_or(Locale::EnUs);
+                player.send_system_message(&TextComponent::text(Self::nation_chat_line(
+                    locale,
+                    "Nation chat is unavailable right now, so your message was not sent.",
+                    "현재 국가 채팅을 사용할 수 없어 메시지가 전송되지 않았습니다.",
+                )));
+            }
             return;
         }
 
