@@ -1,5 +1,6 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
+use crate::item::potion::PotionContents;
 
 impl JavaClient {
     pub fn handle_set_creative_slot(
@@ -15,6 +16,24 @@ impl JavaClient {
         let item_stack = packet
             .clicked_item
             .to_stack_for_version(&pumpkin_data::packet::CURRENT_MC_VERSION);
+        let server = player.world().server.upgrade();
+
+        // Opt-in: refuse a banned top-level potion before it enters the inventory,
+        // leaving the server stack unchanged. The creative client predicted the
+        // slot, so resync the authoritative contents afterwards.
+        if valid_slot
+            && server.as_ref().is_some_and(|server| {
+                server
+                    .advanced_config
+                    .restrictions
+                    .deny_banned_potion_creative_slot
+            })
+            && PotionContents::is_banned_potion_variant(&item_stack)
+        {
+            player.sync_inventory_to_client();
+            return Ok(());
+        }
+
         let mut creative_event =
             crate::plugin::api::events::inventory::inventory_creative::InventoryCreativeEvent::new(
                 player.clone(),
@@ -22,8 +41,8 @@ impl JavaClient {
                 item_stack.item.registry_key.to_string(),
                 item_stack.item_count,
             );
-        if let Some(server) = player.world().server.upgrade() {
-            creative_event = server.plugin_manager.fire_blocking(&server, creative_event);
+        if let Some(server) = &server {
+            creative_event = server.plugin_manager.fire_blocking(server, creative_event);
         }
         if creative_event.cancelled {
             return Ok(());

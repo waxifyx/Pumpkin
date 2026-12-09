@@ -61,6 +61,20 @@ pub struct RestrictionsConfig {
     /// [`Self::remove_banned_potions_on_login`]; none of them implies another.
     #[toml(default = Self::default().deny_banned_potion_pickup)]
     pub deny_banned_potion_pickup: bool,
+
+    /// Whether to deny a creative Java player setting a prohibited potion variant
+    /// into an inventory slot through the creative inventory.
+    ///
+    /// The top-level stack of the request is checked before the slot is written, so
+    /// the server stack is left unchanged: a denied request fires no creative event
+    /// and the client is sent the existing inventory resync. Potions nested inside a
+    /// carried container are not scanned, and potions obtained by other means are
+    /// not affected. This is separate from
+    /// [`Self::deny_banned_potion_use`], [`Self::deny_banned_potion_brewing`],
+    /// [`Self::deny_banned_potion_pickup`] and
+    /// [`Self::remove_banned_potions_on_login`]; none of them implies another.
+    #[toml(default = Self::default().deny_banned_potion_creative_slot)]
+    pub deny_banned_potion_creative_slot: bool,
 }
 
 impl Default for RestrictionsConfig {
@@ -70,6 +84,7 @@ impl Default for RestrictionsConfig {
             deny_banned_potion_use: false,
             deny_banned_potion_brewing: false,
             deny_banned_potion_pickup: false,
+            deny_banned_potion_creative_slot: false,
         }
     }
 }
