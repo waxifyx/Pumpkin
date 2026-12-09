@@ -5,6 +5,7 @@ use std::sync::{
 };
 
 use crate::block::entities::PropertyDelegate;
+use crate::item::potion::PotionContents;
 use pumpkin_data::block_properties::BlockProperties;
 use pumpkin_data::data_component_impl::BrewingFuelImpl;
 use pumpkin_data::item::Item;
@@ -32,6 +33,27 @@ pub struct BrewingStandBlockEntity {
     pub last_potion_count: StdMutex<Option<[bool; 3]>>,
     pub ingredient_item: StdMutex<Option<&'static pumpkin_data::item::Item>>,
     pub metadata: super::ContainerMetadata,
+}
+
+/// What brewing the current ingredient does to one potion slot.
+enum BrewOutcome {
+    /// No recipe applies to this slot.
+    NoMatch,
+    /// A dynamic recipe matched but its output item could not be resolved, so the
+    /// slot is left unchanged.
+    Unresolved,
+    /// The slot becomes this stack.
+    Brewed(ItemStack),
+}
+
+/// The result of scanning the three potion slots for the current ingredient.
+#[derive(Default)]
+struct SlotScan {
+    /// Whether a brew may start or continue.
+    brewable: bool,
+    /// Whether the stand has banned outputs and no permitted output, so a fuel refill
+    /// would only fill a tank it cannot use.
+    blocked_only: bool,
 }
 
 impl BrewingStandBlockEntity {
@@ -109,64 +131,182 @@ impl BrewingStandBlockEntity {
             .is_some_and(|stored| !ingredient.is_empty() && ingredient.get_item().id == stored.id)
     }
 
-    /// Check if any potion slot has a valid recipe with the ingredient
+    /// Whether a brew may start or continue with the current ingredient.
     fn is_brewable(&self, ingredient: &ItemStack, world: &Arc<crate::world::World>) -> bool {
+        self.scan_slots(ingredient, world).brewable
+    }
+
+    /// Scan the three potion slots once, resolving each slot's actual result, and
+    /// report whether a brew may proceed and whether a refill would only fill a tank
+    /// that a blocked-only stand cannot use.
+    fn scan_slots(&self, ingredient: &ItemStack, world: &Arc<crate::world::World>) -> SlotScan {
         if ingredient.is_empty() {
-            return false;
+            return SlotScan::default();
         }
 
-        let ingredient_id = ingredient.get_item().id;
-
-        // Check potion recipes (water bottle -> potions, potion upgrades, etc.)
+        let denial = Self::brewing_denied_enabled(world);
         let Ok(items) = self.items.read() else {
-            return false;
+            return SlotScan::default();
         };
+
+        let mut has_match = false;
+        let mut has_permitted = false;
+        let mut has_blocked = false;
         for slot_idx in 0..3usize {
             let slot = &items[slot_idx];
             if slot.is_empty() {
                 continue;
             }
 
-            let slot_item_id = slot.get_item().id;
-            let potion_id = slot
-                .get_data_component::<pumpkin_data::data_component_impl::PotionContentsImpl>()
-                .and_then(|pc| pc.potion_id);
-
-            // 1. Check data-driven BREWING_RECIPES from datapack
-            for recipe in &BREWING_RECIPES {
-                if slot_item_id == recipe.from_item().id
-                    && ingredient_id == recipe.ingredient().id
-                    && potion_id == Some(recipe.from_potion().id as i32)
-                {
-                    return true;
-                }
-            }
-
-            // 2. Check dynamic brewing recipes from loaded datapacks
-            if let Some(server) = world.server.upgrade() {
-                let dynamic_recipes = server.recipe_manager.get_dynamic_recipes_internal();
-                let slot_key = format!("minecraft:{}", slot.get_item().registry_key);
-                let ing_key = format!("minecraft:{}", ingredient.get_item().registry_key);
-                for dyn_recipe in &dynamic_recipes {
-                    if let DynamicRecipe::Brewing(r) = dyn_recipe
-                        && r.input_item == slot_key
-                        && r.reagent == ing_key
-                    {
-                        if let Some(req_pot) = &r.input_potion {
-                            let current_pot = potion_id
-                                .and_then(|id| Potion::from_id(id as u8))
-                                .map(|p| format!("minecraft:{}", p.name));
-                            if current_pot.as_deref() != Some(req_pot.as_str()) {
-                                continue;
-                            }
-                        }
-                        return true;
+            // Resolve the slot's actual result once instead of re-resolving at each
+            // matching recipe.
+            match Self::resolve_brew(slot, ingredient, world) {
+                BrewOutcome::NoMatch => {}
+                BrewOutcome::Unresolved => has_match = true,
+                BrewOutcome::Brewed(output) => {
+                    has_match = true;
+                    if denial && PotionContents::is_banned_potion_variant(&output) {
+                        has_blocked = true;
+                    } else {
+                        has_permitted = true;
                     }
                 }
             }
         }
 
-        false
+        // With denial off, any match counts (including an unresolved dynamic output).
+        // With denial on, only a permitted result counts, and an unresolved output is
+        // not permitted.
+        SlotScan {
+            brewable: if denial { has_permitted } else { has_match },
+            blocked_only: denial && has_blocked && !has_permitted,
+        }
+    }
+
+    /// Whether the config asks to deny brewing a prohibited named potion variant.
+    fn brewing_denied_enabled(world: &Arc<crate::world::World>) -> bool {
+        let Some(server) = world.server.upgrade() else {
+            return false;
+        };
+        server
+            .advanced_config
+            .restrictions
+            .deny_banned_potion_brewing
+    }
+
+    /// Whether a would-be fuel refill must be suppressed because the stand's outputs
+    /// are all blocked while none are permitted.
+    fn refill_blocked(&self, world: &Arc<crate::world::World>) -> bool {
+        let Ok(items) = self.items.try_read() else {
+            return false;
+        };
+        // Match `try_refill_fuel`'s preconditions so the scan only runs when a refill,
+        // and its fuel event, would otherwise happen.
+        let refill_possible = self.fuel.load(Ordering::Relaxed) <= 0
+            && !items[4].is_empty()
+            && items[4].get_data_component::<BrewingFuelImpl>().is_some();
+        if !refill_possible {
+            return false;
+        }
+        let ingredient = items[3].clone();
+        drop(items);
+        self.scan_slots(&ingredient, world).blocked_only
+    }
+
+    /// Resolve, once, the exact result of brewing `ingredient` in `slot`: the static
+    /// recipes first, then the loaded dynamic recipes.
+    ///
+    /// This is the single construction used both to preflight denial and to apply the
+    /// brew, so the checked result is exactly what would be written to the slot.
+    fn resolve_brew(
+        slot: &ItemStack,
+        ingredient: &ItemStack,
+        world: &Arc<crate::world::World>,
+    ) -> BrewOutcome {
+        let slot_item_id = slot.get_item().id;
+        let potion_id = slot
+            .get_data_component::<pumpkin_data::data_component_impl::PotionContentsImpl>()
+            .and_then(|pc| pc.potion_id);
+
+        // 1. Data-driven BREWING_RECIPES from datapack
+        for recipe in &BREWING_RECIPES {
+            if slot_item_id == recipe.from_item().id
+                && recipe.ingredient().id == ingredient.get_item().id
+                && potion_id == Some(recipe.from_potion().id as i32)
+            {
+                let mut new_slot = ItemStack::new(1, recipe.to_item());
+                let mut pc = slot
+                    .get_data_component::<pumpkin_data::data_component_impl::PotionContentsImpl>()
+                    .cloned()
+                    .unwrap_or_else(|| pumpkin_data::data_component_impl::PotionContentsImpl {
+                        potion_id: None,
+                        custom_color: None,
+                        custom_effects: Vec::new(),
+                        custom_name: None,
+                    });
+                pc.potion_id = Some(recipe.to_potion().id as i32);
+                new_slot.set_data_component(pc);
+                return BrewOutcome::Brewed(new_slot);
+            }
+        }
+
+        // 2. Dynamic brewing recipes from loaded datapacks
+        let Some(server) = world.server.upgrade() else {
+            return BrewOutcome::NoMatch;
+        };
+        let dynamic_recipes = server.recipe_manager.get_dynamic_recipes_internal();
+        let slot_key = format!("minecraft:{}", slot.get_item().registry_key);
+        let ing_key = format!("minecraft:{}", ingredient.get_item().registry_key);
+        let mut matched = false;
+        for dyn_recipe in &dynamic_recipes {
+            if let DynamicRecipe::Brewing(r) = dyn_recipe
+                && r.input_item == slot_key
+                && r.reagent == ing_key
+            {
+                if let Some(req_pot) = &r.input_potion {
+                    let current_pot = potion_id
+                        .and_then(|id| Potion::from_id(id as u8))
+                        .map(|p| format!("minecraft:{}", p.name));
+                    if current_pot.as_deref() != Some(req_pot.as_str()) {
+                        continue;
+                    }
+                }
+                matched = true;
+                if let Some(target_item) = Item::from_registry_key(
+                    r.output_item
+                        .strip_prefix("minecraft:")
+                        .unwrap_or(&r.output_item),
+                ) {
+                    let mut new_slot = ItemStack::new(1, target_item);
+                    let mut pc = slot
+                        .get_data_component::<pumpkin_data::data_component_impl::PotionContentsImpl>()
+                        .cloned()
+                        .unwrap_or_else(|| pumpkin_data::data_component_impl::PotionContentsImpl {
+                            potion_id: None,
+                            custom_color: None,
+                            custom_effects: Vec::new(),
+                            custom_name: None,
+                        });
+                    if let Some(out_pot_name) = &r.output_potion
+                        && let Some(out_pot) = Potion::from_name(
+                            out_pot_name
+                                .strip_prefix("minecraft:")
+                                .unwrap_or(out_pot_name),
+                        )
+                    {
+                        pc.potion_id = Some(out_pot.id as i32);
+                    }
+                    new_slot.set_data_component(pc);
+                    return BrewOutcome::Brewed(new_slot);
+                }
+            }
+        }
+
+        if matched {
+            BrewOutcome::Unresolved
+        } else {
+            BrewOutcome::NoMatch
+        }
     }
 
     /// Perform the brewing process on all valid potion slots
@@ -175,8 +315,6 @@ impl BrewingStandBlockEntity {
         if ingredient.is_empty() {
             return;
         }
-
-        let ingredient_id = ingredient.get_item().id;
 
         // Fire BrewEvent before mutating items
         if let Some(server) = world.server.upgrade() {
@@ -198,97 +336,24 @@ impl BrewingStandBlockEntity {
                 return;
             };
 
+            let denial = Self::brewing_denied_enabled(world);
             for slot_idx in 0..3usize {
                 let slot = &mut items[slot_idx];
                 if slot.is_empty() {
                     continue;
                 }
 
-                let slot_item_id = slot.get_item().id;
-                let potion_id = slot
-                    .get_data_component::<pumpkin_data::data_component_impl::PotionContentsImpl>()
-                    .and_then(|pc| pc.potion_id);
-
-                // 1. Try data-driven BREWING_RECIPES
-                let mut item_brewed = false;
-                for recipe in &BREWING_RECIPES {
-                    if slot_item_id == recipe.from_item().id
-                        && recipe.ingredient().id == ingredient_id
-                        && potion_id == Some(recipe.from_potion().id as i32)
-                    {
-                        let mut new_slot = ItemStack::new(1, recipe.to_item());
-                        let mut pc = slot
-                            .get_data_component::<pumpkin_data::data_component_impl::PotionContentsImpl>()
-                            .cloned()
-                            .unwrap_or_else(|| pumpkin_data::data_component_impl::PotionContentsImpl {
-                                potion_id: None,
-                                custom_color: None,
-                                custom_effects: Vec::new(),
-                                custom_name: None,
-                            });
-                        pc.potion_id = Some(recipe.to_potion().id as i32);
-                        new_slot.set_data_component(pc);
-                        *slot = new_slot;
-                        item_brewed = true;
-                        ingredient_used = true;
-                        break;
-                    }
-                }
-
-                if item_brewed {
+                let outcome = Self::resolve_brew(slot, ingredient, world);
+                let BrewOutcome::Brewed(new_slot) = outcome else {
+                    continue;
+                };
+                // A slot whose actual result is a prohibited named form is left
+                // untouched; permitted slots in the same brew still apply.
+                if denial && PotionContents::is_banned_potion_variant(&new_slot) {
                     continue;
                 }
-
-                // 2. Try dynamic brewing recipes from loaded datapacks
-                if let Some(server) = world.server.upgrade() {
-                    let dynamic_recipes = server.recipe_manager.get_dynamic_recipes_internal();
-                    let slot_key = format!("minecraft:{}", slot.get_item().registry_key);
-                    let ing_key = format!("minecraft:{}", ingredient.get_item().registry_key);
-                    for dyn_recipe in &dynamic_recipes {
-                        if let DynamicRecipe::Brewing(r) = dyn_recipe
-                            && r.input_item == slot_key
-                            && r.reagent == ing_key
-                        {
-                            if let Some(req_pot) = &r.input_potion {
-                                let current_pot = potion_id
-                                    .and_then(|id| Potion::from_id(id as u8))
-                                    .map(|p| format!("minecraft:{}", p.name));
-                                if current_pot.as_deref() != Some(req_pot.as_str()) {
-                                    continue;
-                                }
-                            }
-                            if let Some(target_item) = Item::from_registry_key(
-                                r.output_item
-                                    .strip_prefix("minecraft:")
-                                    .unwrap_or(&r.output_item),
-                            ) {
-                                let mut new_slot = ItemStack::new(1, target_item);
-                                let mut pc = slot
-                                    .get_data_component::<pumpkin_data::data_component_impl::PotionContentsImpl>()
-                                    .cloned()
-                                    .unwrap_or_else(|| pumpkin_data::data_component_impl::PotionContentsImpl {
-                                        potion_id: None,
-                                        custom_color: None,
-                                        custom_effects: Vec::new(),
-                                        custom_name: None,
-                                    });
-                                if let Some(out_pot_name) = &r.output_potion
-                                    && let Some(out_pot) = Potion::from_name(
-                                        out_pot_name
-                                            .strip_prefix("minecraft:")
-                                            .unwrap_or(out_pot_name),
-                                    )
-                                {
-                                    pc.potion_id = Some(out_pot.id as i32);
-                                }
-                                new_slot.set_data_component(pc);
-                                *slot = new_slot;
-                                ingredient_used = true;
-                                break;
-                            }
-                        }
-                    }
-                }
+                *slot = new_slot;
+                ingredient_used = true;
             }
 
             // Consume one ingredient
@@ -397,6 +462,14 @@ impl BrewingStandBlockEntity {
         } else {
             default_uses
         };
+
+        // The fuel event handler can change the stand's bottles. With denial enabled,
+        // skip the refill if the stand became blocked-only during the event, so no fuel
+        // is committed for a stand that cannot brew a permitted potion. No inventory
+        // guard is held here, so this read cannot recurse into the write below.
+        if Self::brewing_denied_enabled(world) && self.refill_blocked(world) {
+            return false;
+        }
 
         let mut dropped_remainder = None;
         let refilled = if self.fuel.load(Ordering::Relaxed) <= 0
@@ -765,10 +838,18 @@ impl crate::block::entities::BlockEntity for BrewingStandBlockEntity {
     #[allow(clippy::too_many_lines)]
     fn tick(&self, world: &Arc<crate::world::World>) {
         let _ = self.world.set(Arc::downgrade(world));
-        // Refill fuel counter from fuel item if needed
-        let fuel_refilled = self.try_refill_fuel(world);
 
-        // Get current ingredient and check brewing state
+        // Suppress a fuel refill for a blocked-only stand when denial is on. The peek
+        // (and its scan) only runs when a refill could actually fire the fuel event, so
+        // the flag-off and no-refill paths keep the original refill-before-scan order.
+        let fuel_refilled = if Self::brewing_denied_enabled(world) && self.refill_blocked(world) {
+            false
+        } else {
+            self.try_refill_fuel(world)
+        };
+
+        // Read the ingredient and scan again after any refill/event, so the state
+        // transition sees the slots as they are now rather than before the event.
         let Ok(items) = self.items.try_read() else {
             return;
         };

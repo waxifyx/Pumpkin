@@ -28,6 +28,20 @@ pub struct RestrictionsConfig {
     /// covered.
     #[toml(default = Self::default().deny_banned_potion_use)]
     pub deny_banned_potion_use: bool,
+
+    /// Whether to deny a brewing stand producing a prohibited potion variant.
+    ///
+    /// The check uses the result the stand would actually produce for the current
+    /// ingredient, so only banned named forms are blocked. A brew with a mix of
+    /// permitted and prohibited potion slots still applies the permitted slots. A
+    /// stand whose potion slots would all produce a prohibited result does not start
+    /// a brew, so no fuel or ingredient is spent on it.
+    ///
+    /// This covers brewing only: existing potions are not removed, and potions that
+    /// enter the stand by other means are not affected. It is separate from
+    /// [`Self::deny_banned_potion_use`] and [`Self::remove_banned_potions_on_login`].
+    #[toml(default = Self::default().deny_banned_potion_brewing)]
+    pub deny_banned_potion_brewing: bool,
 }
 
 impl Default for RestrictionsConfig {
@@ -35,6 +49,7 @@ impl Default for RestrictionsConfig {
         Self {
             remove_banned_potions_on_login: false,
             deny_banned_potion_use: false,
+            deny_banned_potion_brewing: false,
         }
     }
 }
