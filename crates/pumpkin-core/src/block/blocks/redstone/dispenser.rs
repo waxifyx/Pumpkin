@@ -44,6 +44,7 @@ use crate::item::items::bucket::{
 use crate::item::items::honeycomb::try_wax_block;
 use crate::item::items::ignite::ignition::Ignition;
 use crate::item::items::spawn_egg::prepare_egg_mob;
+use crate::item::potion::PotionContents;
 use crate::plugin::api::events::block::block_shear_entity::BlockShearEntityEvent;
 use crate::plugin::api::events::entity::creature_spawn::CreatureSpawnReason;
 use crate::world::World;
@@ -268,6 +269,11 @@ impl BlockBehaviour for DispenserBlock {
                     position: args.position,
                     facing: props.facing,
                 };
+                // Opt-in: a restricted launch is skipped before the dispense event, so
+                // the selected clone is never written back over the slot.
+                if Self::deny_potion_launch(&ctx, &item) {
+                    return;
+                }
                 Self::dispense(&ctx, dispenser, &mut item);
                 dispenser.set_stack(slot_index, item);
             } else {
@@ -703,6 +709,21 @@ impl DispenserBlock {
             Arc::new(egg),
             WorldEvent::SoundDispenserProjectileLaunch,
         );
+    }
+
+    /// Whether a prohibited splash or lingering launch must be skipped.
+    ///
+    /// Runs before [`Self::dispense`], so a denied launch fires no dispense event, and
+    /// the caller returns without writing the selected clone back over the slot.
+    fn deny_potion_launch(ctx: &DispenseContext<'_>, item: &ItemStack) -> bool {
+        if item.item.id != Item::SPLASH_POTION.id && item.item.id != Item::LINGERING_POTION.id {
+            return false;
+        }
+        let Some(server) = ctx.world.server.upgrade() else {
+            return false;
+        };
+        server.advanced_config.restrictions.deny_banned_potion_use
+            && PotionContents::is_banned_potion_variant(item)
     }
 
     fn dispense_splash_potion(ctx: &DispenseContext<'_>, item: &mut ItemStack) {

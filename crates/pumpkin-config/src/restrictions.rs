@@ -19,13 +19,18 @@ pub struct RestrictionsConfig {
     pub remove_banned_potions_on_login: bool,
 
     /// Whether to deny a real Java player's use of a prohibited potion variant
-    /// held in the active hand.
+    /// held in the active hand, and a dispenser launching one as a splash or
+    /// lingering projectile.
     ///
     /// This blocks the use action itself and is separate from
     /// [`Self::remove_banned_potions_on_login`]; neither setting implies the
-    /// other. It covers only a Java player using the item in hand: Bedrock
-    /// players, dispensers, brewing, and how a potion was obtained are not
-    /// covered.
+    /// other. A denied dispenser launch is skipped before the dispense event and
+    /// before the stack is split, so the potion stays in the dispenser unspent:
+    /// no dispense event fires and no projectile, sound, or particles follow. It
+    /// covers only a Java player using the item in hand and a dispenser launching
+    /// a splash or lingering potion: Bedrock players, potions a dispenser ejects
+    /// without launching, brewing, witch and other mob use, and how a potion was
+    /// obtained are not covered.
     #[toml(default = Self::default().deny_banned_potion_use)]
     pub deny_banned_potion_use: bool,
 
