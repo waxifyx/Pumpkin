@@ -42,6 +42,7 @@ pub use networking::management::ManagementServerConfig;
 pub use networking::packet_limiter::PacketLimiterConfig;
 pub use plugins::{PluginOverride, PluginsConfig};
 pub use pvp::PVPConfig;
+pub use restrictions::RestrictionsConfig;
 pub use server_links::ServerLinksConfig;
 pub use telemetry::TelemetryConfig;
 pub use update_checker::UpdateCheckerConfig;
@@ -64,6 +65,7 @@ pub mod op;
 mod advancement;
 mod player_data;
 mod pvp;
+mod restrictions;
 mod server_links;
 mod toml_adapters;
 /// Whitelist configuration options.
@@ -195,6 +197,9 @@ pub struct AdvancedConfiguration {
     /// Player-vs-player rules and mechanics.
     #[toml(default = Self::default().pvp)]
     pub pvp: PVPConfig,
+    /// Opt-in item and entity restrictions.
+    #[toml(default = Self::default().restrictions)]
+    pub restrictions: RestrictionsConfig,
     /// Server links configuration exposed to clients.
     #[toml(default = Self::default().server_links)]
     pub server_links: ServerLinksConfig,

@@ -6,6 +6,7 @@ use crate::data::datapack::DatapackManager;
 use crate::data::player_server::ServerPlayerData;
 use crate::entity::NBTStorage;
 use crate::entity::player::simulated_player::SimulatedPlayer;
+use crate::item::potion::{BannedPotionRemoval, PotionContents};
 use crate::item::registry::ItemRegistry;
 use crate::net::authentication::fetch_mojang_public_keys;
 use crate::net::{ClientPlatform, DisconnectReason, EncryptionError, GameProfile, PlayerConfig};
@@ -184,6 +185,47 @@ pub struct Server {
     // world stuff which maybe should be put into a struct
     pub level_info: Arc<ArcSwap<LevelData>>,
     world_info_writer: Arc<dyn WorldInfoWriter>,
+}
+
+fn merge_banned_potion_removal(total: &mut BannedPotionRemoval, next: BannedPotionRemoval) {
+    total.removed += next.removed;
+    total.retained_with_item_data += next.retained_with_item_data;
+    total.retained_uninspectable += next.retained_uninspectable;
+    total.depth_limit_reached |= next.depth_limit_reached;
+    total.unscanned |= next.unscanned;
+}
+
+/// Removes prohibited potion variants from a player's carried stacks: the main
+/// inventory, armor, off-hand, and containers nested inside them. Ender chest
+/// contents are deliberately excluded.
+fn remove_banned_potions_from_carried(player: &Player) -> BannedPotionRemoval {
+    let mut total = BannedPotionRemoval::default();
+
+    {
+        let mut inventory = player
+            .inventory
+            .main_inventory
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for stack in inventory.iter_mut() {
+            let outcome = PotionContents::remove_banned_potions(stack);
+            merge_banned_potion_removal(&mut total, outcome);
+        }
+    }
+
+    {
+        let mut equipment = player
+            .inventory
+            .entity_equipment
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for stack in equipment.equipment.values_mut() {
+            let outcome = PotionContents::remove_banned_potions(stack);
+            merge_banned_potion_removal(&mut total, outcome);
+        }
+    }
+
+    total
 }
 
 impl Server {
@@ -782,6 +824,22 @@ impl Server {
             // The data file itself proves this is a returning player. Older Bedrock
             // sessions could persist HasPlayedBefore as false and mask a valid Pos.
             player.has_played_before.store(true, Ordering::Relaxed);
+        }
+
+        // Saved inventory is loaded; clean it before admission sends it to the client.
+        if self
+            .advanced_config
+            .restrictions
+            .remove_banned_potions_on_login
+            && !matches!(player.client.as_ref(), ClientPlatform::SimulatedPlayer(_))
+        {
+            let outcome = remove_banned_potions_from_carried(&player);
+            if !outcome.is_complete() {
+                warn!(
+                    "Prohibited potion login cleanup for {} did not complete; prohibited potions may remain in the carried inventory.",
+                    player.gameprofile.name
+                );
+            }
         }
 
         // Wrap in Arc after data is loaded
