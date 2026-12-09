@@ -1,5 +1,7 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
+use crate::item::potion::PotionContents;
+use pumpkin_inventory::Inventory;
 use pumpkin_util::version::JavaMinecraftVersion;
 
 impl JavaClient {
@@ -24,6 +26,12 @@ impl JavaClient {
 
         let mut item_in_hand = inventory.get_stack_in_hand(hand);
 
+        // Deny before the active hand, statistics, events, and effects run, so a
+        // prohibited variant is never consumed by a Java player.
+        if Self::deny_banned_potion_use(player, hand, &item_in_hand, server) {
+            return;
+        }
+
         let mut consume_event =
             crate::plugin::api::events::player::player_item_consume::PlayerItemConsumeEvent::new(
                 player.clone(),
@@ -32,6 +40,16 @@ impl JavaClient {
         consume_event = server.plugin_manager.fire_blocking(server, consume_event);
         if consume_event.cancelled {
             return;
+        }
+
+        // The consume event can change the held stack. Recheck the actual stack
+        // before counting the use so a prohibited variant that replaced the
+        // captured one is denied instead of recorded.
+        if server.advanced_config.restrictions.deny_banned_potion_use {
+            let current_in_hand = inventory.get_stack_in_hand(hand);
+            if Self::deny_banned_potion_use(player, hand, &current_in_hand, server) {
+                return;
+            }
         }
 
         let (item_id, _item) = (item_in_hand.item.id, item_in_hand.item);
@@ -79,6 +97,29 @@ impl JavaClient {
                     .on_use_with_rotation(&stack_for_use, player, use_yaw, use_pitch, hand);
             }
         }}
+    }
+
+    /// Whether the held stack is a prohibited potion variant that must be denied.
+    ///
+    /// A Java client predicts the item decrement for splash and lingering throws,
+    /// so a denied throw sends the authoritative hand slot back instead of letting
+    /// the client keep the predicted count.
+    fn deny_banned_potion_use(
+        player: &Arc<Player>,
+        hand: Hand,
+        stack: &ItemStack,
+        server: &Arc<Server>,
+    ) -> bool {
+        if !server.advanced_config.restrictions.deny_banned_potion_use
+            || !PotionContents::is_banned_potion_variant(stack)
+        {
+            return false;
+        }
+
+        if stack.item.id == Item::SPLASH_POTION.id || stack.item.id == Item::LINGERING_POTION.id {
+            force_hand_slot(player, hand);
+        }
+        true
     }
 
     fn prepare_hand_item_for_use(player: &Arc<Player>, hand: Hand, held: &mut ItemStack) {
@@ -197,4 +238,58 @@ impl JavaClient {
         fish_event = server.plugin_manager.fire_blocking(server, fish_event);
         !fish_event.cancelled
     }
+}
+
+/// Sends the authoritative stack for a hand slot as a single container slot update.
+///
+/// `sync_hand_slot` goes through the screen handler diff, which sees no
+/// server-side change after a denied use, so the client keeps its predicted item
+/// count. This resolves the slot and reads its item at send time, then sends only
+/// that slot.
+pub(crate) fn force_hand_slot(player: &Player, hand: Hand) {
+    let slot_index = if matches!(hand, Hand::Right) {
+        player.inventory.get_selected_slot() as usize
+    } else {
+        PlayerInventory::OFF_HAND_SLOT
+    };
+    let stack = player.inventory.get_slot(slot_index);
+    let inventory: Arc<dyn Inventory> = player.inventory.clone();
+
+    let current = player
+        .current_screen_handler
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    {
+        let handler = current
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if send_hand_slot(&*handler, &inventory, slot_index, &stack) {
+            return;
+        }
+    }
+
+    // Container menus omit the offhand slot; the player inventory window holds it.
+    let handler = player
+        .player_screen_handler
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    send_hand_slot(&*handler, &inventory, slot_index, &stack);
+}
+
+fn send_hand_slot(
+    handler: &dyn ScreenHandler,
+    inventory: &Arc<dyn Inventory>,
+    slot_index: usize,
+    stack: &ItemStack,
+) -> bool {
+    let Some(screen_slot) = handler.get_slot_index(inventory, slot_index) else {
+        return false;
+    };
+    let behaviour = handler.get_behaviour();
+    if let Some(sync_handler) = behaviour.sync_handler.as_ref() {
+        let next_revision = behaviour.next_revision();
+        sync_handler.update_slot(behaviour, screen_slot, stack, next_revision);
+    }
+    true
 }

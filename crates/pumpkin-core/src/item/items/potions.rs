@@ -8,7 +8,10 @@ use crate::entity::player::Player;
 use crate::entity::projectile::{
     lingering_potion::LingeringPotionEntity, splash_potion::SplashPotionEntity,
 };
+use crate::item::potion::PotionContents;
 use crate::item::{ItemBehaviour, ItemMetadata};
+use crate::net::ClientPlatform;
+use crate::net::java::play::use_item::force_hand_slot;
 use crate::server::Server;
 use pumpkin_data::data_component_impl::PotionContentsImpl;
 use pumpkin_data::entity::EntityType;
@@ -51,6 +54,29 @@ const ROLL: f32 = -20.0;
 const POWER: f32 = 0.5;
 const DIVERGENCE: f32 = 1.0;
 const THROW_SOUND_VOLUME: f32 = 0.5;
+
+/// Whether the throw's actual held stack must be denied before any side effects.
+///
+/// The use-item handler already checked the stack it captured, but splash and
+/// lingering throws re-read the hand here, so the check is repeated on the stack
+/// that would actually be thrown. A denied throw sends the held slot back because
+/// the Java client predicted the throw's item decrement.
+fn deny_potion_throw(player: &Player, hand: pumpkin_util::Hand, stack: &ItemStack) -> bool {
+    if !matches!(player.client.as_ref(), ClientPlatform::Java(_)) {
+        return false;
+    }
+    let Some(server) = player.world().server.upgrade() else {
+        return false;
+    };
+    if !server.advanced_config.restrictions.deny_banned_potion_use
+        || !PotionContents::is_banned_potion_variant(stack)
+    {
+        return false;
+    }
+
+    force_hand_slot(player, hand);
+    true
+}
 
 fn try_convert_to_mud(
     item: &mut ItemStack,
@@ -163,6 +189,9 @@ impl ItemBehaviour for SplashPotionItem {
         if stack.is_empty() || stack.item.id != Item::SPLASH_POTION.id {
             return;
         }
+        if deny_potion_throw(player, hand, &stack) {
+            return;
+        }
 
         let position = player.position();
         let world = player.world();
@@ -231,6 +260,9 @@ impl ItemBehaviour for LingeringPotionItem {
             pumpkin_util::Hand::Left => player.inventory.off_hand_item(),
         };
         if stack.is_empty() || stack.item.id != Item::LINGERING_POTION.id {
+            return;
+        }
+        if deny_potion_throw(player, hand, &stack) {
             return;
         }
 
