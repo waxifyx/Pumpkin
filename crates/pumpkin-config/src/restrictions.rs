@@ -75,6 +75,27 @@ pub struct RestrictionsConfig {
     /// [`Self::remove_banned_potions_on_login`]; none of them implies another.
     #[toml(default = Self::default().deny_banned_potion_creative_slot)]
     pub deny_banned_potion_creative_slot: bool,
+
+    /// Whether to deny a real Java player taking a prohibited potion variant out of
+    /// a non-player container slot into their own inventory with a shift-click
+    /// (quick-move) or a hotbar/off-hand number-key swap.
+    ///
+    /// This covers looting a container and acquiring a villager trade result the same
+    /// way. The source slot is re-read under the handler lock just before the move, so
+    /// the top-level stack that is actually about to move is the one checked. A denied
+    /// move leaves the stack where it is and resyncs the screen, so nothing is granted,
+    /// consumed, or deleted. The player's own inventory screen is exempt: its
+    /// non-player slots are only the personal crafting grid, and moving within the
+    /// player's own inventory is not affected. Cursor clicks, click-and-drag, drop and
+    /// close actions, the creative inventory, potions nested inside a carried
+    /// container, and Bedrock players are not covered. This is separate from
+    /// [`Self::deny_banned_potion_use`], [`Self::deny_banned_potion_brewing`],
+    /// [`Self::deny_banned_potion_pickup`],
+    /// [`Self::deny_banned_potion_creative_slot`] and
+    /// [`Self::remove_banned_potions_on_login`]; none of them implies another.
+    #[toml(default = Self::default().deny_banned_potion_container_take)]
+    pub deny_banned_potion_container_take: bool,
+
     /// Whether bare `/nc` toggles a player's plain chat to the nation chat endpoint.
     ///
     /// Disabled by default, and Java edition only. When enabled, bare `/nc` flips a
@@ -97,6 +118,7 @@ impl Default for RestrictionsConfig {
             deny_banned_potion_brewing: false,
             deny_banned_potion_pickup: false,
             deny_banned_potion_creative_slot: false,
+            deny_banned_potion_container_take: false,
             enable_nation_chat_toggle: false,
         }
     }

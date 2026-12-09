@@ -314,6 +314,7 @@ use crate::command::context::command_source::CommandSource;
 use crate::command::node::dispatcher::CommandDispatcher;
 use crate::command::{CommandSender, client_suggestions};
 use crate::data::SaveJSONConfiguration;
+use crate::item::potion::PotionContents;
 use crate::log_at_level;
 use crate::net::{ClientPlatform, GameProfile};
 use crate::net::{DisconnectReason, PlayerConfig};
@@ -7469,6 +7470,8 @@ impl Player {
     pub fn on_slot_click(self: &Arc<Self>, packet: SClickSlot, server: &Arc<Server>) {
         self.update_last_action_time();
 
+        let player_inventory: Arc<dyn Inventory> = self.inventory.clone();
+
         let (
             sync_id,
             can_use,
@@ -7774,6 +7777,42 @@ impl Player {
                 .get_behaviour()
                 .revision
                 .load(Ordering::Relaxed) as i32);
+
+        // Opt-in: re-read the source slot under the handler lock after any plugin
+        // event, so a banned top-level potion cannot leave a non-player container
+        // slot for the player's own inventory through a shift-click or hotbar/off-hand
+        // swap. Trades are acquisitions too, so a banned trade result is guarded the
+        // same way. The player's own inventory screen is exempt: its non-player slots
+        // are only the personal crafting grid, not a container being looted. Leave the
+        // stack in place and resync, since the client predicted the move. A shared
+        // container can still change between this recheck and the move; that window is
+        // left as-is rather than holding a wider inventory lock.
+        if matches!(
+            packet.mode,
+            SlotActionType::QuickMove | SlotActionType::Swap
+        ) && server
+            .advanced_config
+            .restrictions
+            .deny_banned_potion_container_take
+            && !screen_handler.as_any().is::<PlayerScreenHandler>()
+        {
+            let source_is_banned = {
+                let behaviour = screen_handler.get_behaviour();
+                slot >= 0
+                    && (slot as usize) < behaviour.slots.len()
+                    && !Arc::ptr_eq(
+                        &behaviour.slots[slot as usize].get_inventory(),
+                        &player_inventory,
+                    )
+                    && PotionContents::is_banned_potion_variant(
+                        &behaviour.slots[slot as usize].get_cloned_stack(),
+                    )
+            };
+            if source_is_banned {
+                screen_handler.cancel();
+                return;
+            }
+        }
 
         screen_handler.disable_sync();
         screen_handler.on_slot_click(
