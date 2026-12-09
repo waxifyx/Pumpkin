@@ -42,7 +42,7 @@ pub struct ProtectedRegionId(u64);
 pub enum ProtectedRegionRegistrationError {
     /// A break of a block inside the region is still running. Registration can be
     /// retried after that break finishes.
-    #[error("a block break is in progress inside the region")]
+    #[error("a block change is in progress inside the region")]
     BreakInProgress,
 }
 

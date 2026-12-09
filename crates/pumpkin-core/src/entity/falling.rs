@@ -236,21 +236,28 @@ impl EntityBase for FallingEntity {
                     {
                         state_id = waterlogged;
                     }
-                    if world.cancelled_by_plugin(|| {
-                        EntityChangeBlockEvent::new(
-                            entity.entity_id,
-                            landing_pos,
-                            Block::from_state_id(state_id).to_resource_location(),
-                        )
-                    }) || world
-                        .set_block_state_if(&landing_pos, state_id, BlockFlags::NOTIFY_ALL, |now| {
-                            now == current_state.id
+                    // Reserve the landing cell before the event and the write so a
+                    // registration covering it cannot complete mid-placement. A protected cell
+                    // yields no permit, so the block is not written there and drops as on any
+                    // refused placement; the permit lives until this branch ends.
+                    let place_permit = world.acquire_break_permit(&landing_pos);
+                    if place_permit.is_some()
+                        && !world.cancelled_by_plugin(|| {
+                            EntityChangeBlockEvent::new(
+                                entity.entity_id,
+                                landing_pos,
+                                Block::from_state_id(state_id).to_resource_location(),
+                            )
                         })
-                        .is_none()
+                        && world
+                            .set_block_state_if(
+                                &landing_pos,
+                                state_id,
+                                BlockFlags::NOTIFY_ALL,
+                                |now| now == current_state.id,
+                            )
+                            .is_some()
                     {
-                        // Vanilla drops the block when `setBlock` refuses; here also when the cell changed under the event.
-                        self.drop_as_item();
-                    } else {
                         self.apply_block_data(&world, landing_pos);
                         // block updates to watchers before the despawn, else a invisible block gap until the tick flush.
                         let placed = world.get_block_state_id(&landing_pos);
@@ -259,6 +266,9 @@ impl EntityBase for FallingEntity {
                             &CBlockUpdate::new(landing_pos, i32::from(placed.as_u16()).into()),
                             &CUpdateBlock::new(landing_pos, BlockState::to_be_network_id(placed)),
                         );
+                    } else {
+                        // Vanilla drops the block when `setBlock` refuses; here also when the cell changed under the event or is protected.
+                        self.drop_as_item();
                     }
                 } else {
                     self.drop_as_item();
