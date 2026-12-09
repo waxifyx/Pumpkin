@@ -281,11 +281,12 @@ pub(crate) fn try_pickup_fluid_at(
     let (block, state) = world.get_block_and_state_id(&block_pos);
 
     if block == &Block::POWDER_SNOW {
+        // Only grant a filled bucket when the block was actually removed.
         world.break_block(
             &block_pos,
             None,
             BlockFlags::NOTIFY_ALL | BlockFlags::SKIP_DROPS,
-        );
+        )?;
         return Some(&Item::POWDER_SNOW_BUCKET);
     }
 

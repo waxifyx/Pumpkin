@@ -37,6 +37,7 @@ mod neighbor_updater;
 pub mod phantom_spawner;
 pub mod poi_scan;
 pub mod portal;
+mod protected_regions;
 pub mod raid;
 pub mod random_sequences;
 pub mod stopwatches;
@@ -192,6 +193,8 @@ pub mod scoreboard;
 pub mod weather;
 
 pub use environment::EnvironmentAttributes;
+pub(crate) use protected_regions::BreakPermit;
+pub use protected_regions::{ProtectedRegion, ProtectedRegionId, ProtectedRegionRegistrationError};
 pub use pumpkin_data::environment_attribute::{Activity, MoonPhase};
 
 use crate::plugin::api::events::{Cancellable, Payload};
@@ -352,6 +355,8 @@ pub struct World {
     pub custom_data: std::sync::Mutex<NbtCompound>,
     /// Persistent custom data for block entities at specific positions
     pub custom_block_entity_data: DashMap<BlockPos, NbtCompound>,
+    /// Volumes in this world whose blocks ordinary breaks must not remove.
+    protected_regions: protected_regions::ProtectedRegions,
     pub(crate) encoded_chunk_cache: DashMap<Vector2<i32>, crate::net::chunk_sender::EncodedChunk>,
     /// Entity tracker responsible for tracking entity visibility and sending delta/status packets to watchers.
     pub entity_tracker: entity_tracker::EntityTracker,
@@ -546,6 +551,7 @@ impl World {
             pending_block_entity_migrations: crossbeam::queue::SegQueue::new(),
             custom_data: std::sync::Mutex::new(custom_data),
             custom_block_entity_data: DashMap::new(),
+            protected_regions: protected_regions::ProtectedRegions::default(),
             encoded_chunk_cache: DashMap::new(),
             entity_tracker: entity_tracker::EntityTracker::new(),
         }
@@ -805,6 +811,37 @@ impl World {
         let dz = (spawn.0.z - position.0.z).abs();
 
         dx <= radius && dz <= radius
+    }
+
+    /// Registers `region` for protection from ordinary block breaks in this world.
+    ///
+    /// Registration is in memory only. It fails while an intersecting break is in
+    /// flight; retry after that break finishes.
+    pub fn register_protected_region(
+        &self,
+        region: ProtectedRegion,
+    ) -> Result<ProtectedRegionId, ProtectedRegionRegistrationError> {
+        self.protected_regions.register(region)
+    }
+
+    /// Removes a protected region from this world. Returns whether it existed.
+    #[must_use]
+    pub fn unregister_protected_region(&self, id: ProtectedRegionId) -> bool {
+        self.protected_regions.unregister(id)
+    }
+
+    /// Returns whether `position` is inside a registered protected region.
+    #[must_use]
+    pub fn is_in_protected_region(&self, position: &BlockPos) -> bool {
+        self.protected_regions.is_protected(position)
+    }
+
+    /// Reserves `position` for a break until the returned permit drops.
+    ///
+    /// Returns `None` when the position is protected. The reservation makes
+    /// registration covering the position fail until the permit is released.
+    pub(crate) fn acquire_break_permit(&self, position: &BlockPos) -> Option<BreakPermit<'_>> {
+        self.protected_regions.authorize_break(position)
     }
 
     pub async fn shutdown(&self) {
@@ -6396,6 +6433,12 @@ impl World {
         if broken_block_state.is_air() || expected.is_some_and(|id| id != broken_block_state.id) {
             return None;
         }
+
+        // Every allowed break reserves its position before this returns. A
+        // registration covering this position cannot complete until the permit
+        // drops at the end of this function, so keep it through the event and
+        // every write below.
+        let _break_permit = self.acquire_break_permit(position)?;
 
         let mut flags = flags;
         if flags.contains(BlockFlags::SKIP_DROPS)

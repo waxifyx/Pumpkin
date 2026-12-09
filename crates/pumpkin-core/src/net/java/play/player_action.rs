@@ -89,6 +89,19 @@ impl JavaClient {
                         self.update_sequence(player_action.sequence.0);
                         return;
                     }
+                    // The attack callback can mutate the block (dragon egg teleport),
+                    // so hold the break reservation across it. Registration covering
+                    // this position cannot complete until the permit drops.
+                    let _break_permit = if state.is_air() {
+                        None
+                    } else {
+                        let Some(permit) = world.acquire_break_permit(&position) else {
+                            self.sync_block_state_to_client(&world, position);
+                            self.update_sequence(player_action.sequence.0);
+                            return;
+                        };
+                        Some(permit)
+                    };
                     player.start_mining_time.store(
                         player.tick_counter.load(Ordering::Relaxed),
                         Ordering::Relaxed,
