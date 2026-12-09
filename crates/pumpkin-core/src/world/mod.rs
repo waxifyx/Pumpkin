@@ -6616,6 +6616,14 @@ impl World {
             return false;
         }
 
+        // Reserve the cell before loot and the write so a registration covering it
+        // cannot complete mid-break. A protected cell yields no permit, so nothing
+        // drops and the caller is told the block was not broken; the permit lives
+        // until this function returns.
+        let Some(_break_permit) = self.acquire_break_permit(position) else {
+            return false;
+        };
+
         let can_harvest = !broken_block_state.tool_required()
             || tool
                 .as_ref()
