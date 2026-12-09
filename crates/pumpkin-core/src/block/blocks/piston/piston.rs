@@ -122,6 +122,16 @@ impl PistonBlock {
         let sticky = block == &Block::STICKY_PISTON;
 
         let should_extend = should_extend(world, pos, dir);
+
+        // The base is rewritten even by the corrective re-extend below, so reserve
+        // it before any write. A real stroke also writes the head cell, reserved
+        // once the corrective branch is out of the way; both permits stay alive
+        // until this function returns.
+        let extended_pos = pos.offset(dir.to_offset());
+        let Some(_base_permit) = world.acquire_break_permit(pos) else {
+            return false;
+        };
+
         if should_extend && (r#type == 1 || r#type == 2) {
             props.extended = true;
             world.set_block_state(pos, props.to_state_id(block), BlockFlags::NOTIFY_LISTENERS);
@@ -132,6 +142,10 @@ impl PistonBlock {
         if !should_extend && r#type == 0 {
             return false;
         }
+
+        let Some(_head_permit) = world.acquire_break_permit(&extended_pos) else {
+            return false;
+        };
 
         // Extend Piston
         if r#type == 0 {
@@ -184,8 +198,6 @@ impl PistonBlock {
         if event.cancelled {
             return false;
         }
-
-        let extended_pos = pos.offset(dir.to_offset());
 
         if let Some(block_entity) = world.get_block_entity(&extended_pos)
             && let Some(piston) = block_entity.as_any().downcast_ref::<PistonBlockEntity>()
@@ -341,6 +353,13 @@ pub fn try_move(world: &Arc<World>, _block: &Block, block_pos: &BlockPos) {
     }
 }
 
+/// Moves every cell `calculate_push` planned for one piston stroke.
+///
+/// The moved sources, their destinations and the destroyed cells are reserved
+/// before the first write, so a protected cell cancels the move. The base and
+/// head are reserved by `handle_synced_block_event`. Not reserved: the neighbor
+/// updates below, the early `PistonBlockEntity::finish` of an animating pull
+/// cell, and the delayed tick that later writes the moved states back.
 #[expect(clippy::too_many_lines)]
 fn move_piston(
     world: &Arc<World>,
@@ -377,6 +396,23 @@ fn move_piston(
     let mut affected_block_states: Vec<&BlockState> =
         Vec::with_capacity(moved_blocks.len() + broken_blocks.len());
     let move_direction = if extend { dir } else { dir.opposite() };
+
+    // Reserve every moved source and destination plus every destroyed cell before
+    // the first write. On extend this aborts with the world untouched; on a sticky
+    // retract pull the base is already a moving piston, so only the pull is skipped.
+    let mut affected_positions = Vec::with_capacity(broken_blocks.len() + moved_blocks.len() * 2);
+    affected_positions.extend_from_slice(&broken_blocks);
+    for &moved_block_pos in &moved_blocks {
+        affected_positions.push(moved_block_pos);
+        affected_positions.push(moved_block_pos.offset(move_direction.to_offset()));
+    }
+    let mut move_permits = Vec::with_capacity(affected_positions.len());
+    for position in affected_positions {
+        let Some(permit) = world.acquire_break_permit(&position) else {
+            return false;
+        };
+        move_permits.push(permit);
+    }
 
     for &broken_block_pos in broken_blocks.iter().rev() {
         let block_state = world.get_block_state(&broken_block_pos);
@@ -509,6 +545,9 @@ fn move_piston(
     if extend {
         world.update_neighbors_at(&extended_pos, &Block::PISTON_HEAD, None);
     }
+
+    // Keep the reservations through every write above, then release them.
+    drop(move_permits);
 
     true
 }
