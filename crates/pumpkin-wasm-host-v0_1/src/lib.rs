@@ -33,6 +33,7 @@ pub mod ipc;
 pub mod item_stack;
 pub mod java_dialogs;
 pub mod living_entity;
+pub mod loaded_blocks;
 pub mod logging;
 pub mod mob;
 pub mod permission;
