@@ -109,6 +109,9 @@ impl LightningBoltEntity {
 
         let try_place = |p: BlockPos| {
             if world.get_block_state(&p).is_air() && FireBlockBase::can_place_at(world, &p) {
+                let Some(_permit) = world.acquire_break_permit(&p) else {
+                    return;
+                };
                 let fire_block = FireBlockBase::get_fire_type(world, &p);
                 world.set_block_state(&p, fire_block.default_state.id, BlockFlags::NOTIFY_ALL);
                 self.blocks_set_on_fire.fetch_add(1, Ordering::Relaxed);
