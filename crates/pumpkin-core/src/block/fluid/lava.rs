@@ -119,11 +119,17 @@ impl FlowingLava {
                 } else {
                     Block::COBBLESTONE
                 };
+                let Some(_permit) = world.acquire_break_permit(block_pos) else {
+                    return true;
+                };
                 world.set_block_state(block_pos, block.default_state.id, BlockFlags::NOTIFY_ALL);
                 world.sync_world_event(WorldEvent::LavaFizz, *block_pos, 0);
                 return false;
             }
             if below_is_soul_soil && world.get_block(&neighbor_pos) == &Block::BLUE_ICE {
+                let Some(_permit) = world.acquire_break_permit(block_pos) else {
+                    return true;
+                };
                 if let Some(server) = world.server.upgrade() {
                     let mut event =
                         crate::plugin::api::events::block::block_form::BlockFormEvent::new(
@@ -269,6 +275,9 @@ impl FlowingFluid for FlowingLava {
         if new_props.level == Level::L8 && new_props.falling == Falling::True {
             // Stone creation when lava meets water
             if block == &Block::WATER {
+                let Some(_permit) = world.acquire_break_permit(pos) else {
+                    return;
+                };
                 world.set_block_state(pos, Block::STONE.default_state.id, BlockFlags::NOTIFY_ALL);
                 world.sync_world_event(WorldEvent::LavaFizz, *pos, 0);
                 return;

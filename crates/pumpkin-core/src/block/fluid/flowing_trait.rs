@@ -112,6 +112,10 @@ pub trait FlowingFluid: Send + Sync {
                 let new_state_id = new_state.to_state_id(fluid);
 
                 if new_state_id != current_block_state_id {
+                    let Some(_permit) = world.acquire_break_permit(block_pos) else {
+                        self.try_flow(world, fluid, block_pos, &current_fluid_state);
+                        return;
+                    };
                     world.set_block_state(block_pos, new_state_id, BlockFlags::NOTIFY_ALL);
 
                     // Schedule next tick for this position
@@ -123,6 +127,9 @@ pub trait FlowingFluid: Send + Sync {
                 state_for_spreading = new_state;
             } else {
                 if !waterlogged {
+                    let Some(_permit) = world.acquire_break_permit(block_pos) else {
+                        return;
+                    };
                     world.set_block_state(
                         block_pos,
                         Block::AIR.default_state.id,
@@ -157,12 +164,12 @@ pub trait FlowingFluid: Send + Sync {
         let below_pos = block_pos.down();
         let below_state = world.get_block_state(&below_pos);
         let below_block = Block::from_state_id(below_state.id);
-        let is_hole = physics::can_be_replaced(below_state, below_block, fluid);
-
-        // Try to flow down first
-        if is_hole {
+        if physics::can_be_replaced(below_state, below_block, fluid)
+            && let Some(permit) = world.acquire_break_permit(&below_pos)
+        {
             let falling_props = self.get_flowing(Level::L8, true);
             self.spread_to(world, fluid, &below_pos, falling_props);
+            drop(permit);
 
             // Check if we should also spread to sides
             if props.level == Level::L8 && props.falling == Falling::False {
@@ -326,6 +333,9 @@ pub trait FlowingFluid: Send + Sync {
                 if should_convert {
                     let source_props = self.get_source(false);
                     let source_state_id = source_props.to_state_id(fluid);
+                    let Some(_permit) = world.acquire_break_permit(pos) else {
+                        return;
+                    };
                     world.set_block_state(pos, source_state_id, BlockFlags::NOTIFY_ALL);
 
                     // Sources don't need ticks
@@ -342,8 +352,12 @@ pub trait FlowingFluid: Send + Sync {
                     return;
                 }
             }
-        } else {
-            // Replace non-fluid blocks
+        }
+
+        let Some(_permit) = world.acquire_break_permit(pos) else {
+            return;
+        };
+        if self.get_effective_props(fluid, current_state_id).is_none() {
             let block = world.get_block(pos);
             if block.id != Block::AIR.id {
                 world.break_block(pos, None, BlockFlags::NOTIFY_ALL);
