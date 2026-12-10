@@ -32,6 +32,19 @@ impl BlockMetadata for TallPlantBlock {
 }
 
 impl BlockBehaviour for TallPlantBlock {
+    fn placement_footprint(
+        &self,
+        _block: &Block,
+        state_id: BlockStateId,
+        position: &pumpkin_util::math::position::BlockPos,
+    ) -> Vec<pumpkin_util::math::position::BlockPos> {
+        if TallSeagrassLikeProperties::from_state_id(state_id).half == DoubleBlockHalf::Lower {
+            vec![position.up()]
+        } else {
+            Vec::new()
+        }
+    }
+
     fn can_place_at(&self, args: CanPlaceAtArgs<'_>) -> bool {
         let props = TallSeagrassLikeProperties::from_state_id(args.state.id);
         if props.half == DoubleBlockHalf::Upper {

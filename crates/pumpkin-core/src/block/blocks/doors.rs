@@ -220,6 +220,15 @@ impl DoorBlock {
 }
 
 impl BlockBehaviour for DoorBlock {
+    fn placement_footprint(
+        &self,
+        _block: &Block,
+        _state_id: BlockStateId,
+        position: &BlockPos,
+    ) -> Vec<BlockPos> {
+        vec![position.up()]
+    }
+
     fn on_place(&self, args: OnPlaceArgs<'_>) -> BlockStateId {
         let mut door_props = DoorProperties::default(args.block);
         let facing = args.player.living_entity.entity.get_horizontal_facing();

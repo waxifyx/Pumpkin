@@ -70,6 +70,15 @@ const NO_SLEEP_IDS: &[u16] = &[
 pub struct BedBlock;
 
 impl BlockBehaviour for BedBlock {
+    fn placement_footprint(
+        &self,
+        _block: &Block,
+        state_id: BlockStateId,
+        position: &BlockPos,
+    ) -> Vec<BlockPos> {
+        vec![position.offset(BedProperties::from_state_id(state_id).facing.to_offset())]
+    }
+
     fn can_place_at(&self, args: CanPlaceAtArgs<'_>) -> bool {
         if let Some(player) = args.player {
             let facing = player.get_entity().get_horizontal_facing();

@@ -121,6 +121,15 @@ pub trait BlockBehaviour: Send + Sync {
         args.block.default_state.id
     }
 
+    fn placement_footprint(
+        &self,
+        _block: &Block,
+        _state_id: BlockStateId,
+        _position: &BlockPos,
+    ) -> Vec<BlockPos> {
+        Vec::new()
+    }
+
     fn random_tick(&self, _args: RandomTickArgs<'_>) {}
 
     fn can_place_at(&self, _args: CanPlaceAtArgs<'_>) -> bool {

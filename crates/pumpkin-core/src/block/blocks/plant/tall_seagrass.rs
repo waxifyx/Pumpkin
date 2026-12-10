@@ -57,6 +57,19 @@ impl TallSeaGrassBlock {
 }
 
 impl BlockBehaviour for TallSeaGrassBlock {
+    fn placement_footprint(
+        &self,
+        _block: &Block,
+        state_id: BlockStateId,
+        position: &BlockPos,
+    ) -> Vec<BlockPos> {
+        if TallSeagrassLikeProperties::from_state_id(state_id).half == DoubleBlockHalf::Lower {
+            vec![position.up()]
+        } else {
+            Vec::new()
+        }
+    }
+
     fn can_place_at(&self, args: CanPlaceAtArgs<'_>) -> bool {
         let props = TallSeagrassLikeProperties::from_state_id(args.state.id);
         if props.half == DoubleBlockHalf::Upper {

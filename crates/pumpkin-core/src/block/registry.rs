@@ -829,6 +829,26 @@ impl BlockRegistry {
                 .to_state_id(placed_block);
         }
 
+        let mut placement_permits = Vec::new();
+        if let Some(behaviour) = self.get_pumpkin_block(placed_block.id) {
+            let mut footprint =
+                behaviour.placement_footprint(placed_block, new_state, &final_block_pos);
+            footprint.sort_by_key(|pos| (pos.0.x, pos.0.y, pos.0.z));
+            footprint.dedup();
+            for position in footprint {
+                if position == final_block_pos {
+                    continue;
+                }
+                if !world.get_block_state(&position).replaceable() {
+                    return Ok(None);
+                }
+                let Some(permit) = world.acquire_break_permit(&position) else {
+                    return Ok(None);
+                };
+                placement_permits.push(permit);
+            }
+        }
+
         // Mirror vanilla obstruction checks: only entities that block building should prevent
         // placement. (e.g. arrows/xp orbs/displays/markers should not)
         let state = BlockState::from_id(new_state);

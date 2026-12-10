@@ -36,6 +36,19 @@ impl SmallDripleafBlock {
 }
 
 impl BlockBehaviour for SmallDripleafBlock {
+    fn placement_footprint(
+        &self,
+        _block: &Block,
+        state_id: BlockStateId,
+        position: &BlockPos,
+    ) -> Vec<BlockPos> {
+        if SmallDripleafLikeProperties::from_state_id(state_id).half == DoubleBlockHalf::Lower {
+            vec![position.up()]
+        } else {
+            Vec::new()
+        }
+    }
+
     fn can_place_at(&self, args: CanPlaceAtArgs<'_>) -> bool {
         let props = SmallDripleafLikeProperties::from_state_id(args.state.id);
         if props.half == DoubleBlockHalf::Upper {
