@@ -772,6 +772,10 @@ impl BlockRegistry {
             return Ok(None);
         }
 
+        let Some(_permit) = world.acquire_break_permit(&final_block_pos) else {
+            return Ok(None);
+        };
+
         if !self.can_place_at(
             Some(server),
             Some(&*world),
