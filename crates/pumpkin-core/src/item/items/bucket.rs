@@ -27,7 +27,7 @@ use pumpkin_util::{
 use pumpkin_world::{tick::TickPriority, world::BlockFlags};
 use uuid::Uuid;
 
-use crate::world::World;
+use crate::world::{BreakPermit, World};
 
 pub struct EmptyBucketItem;
 pub struct FilledBucketItem;
@@ -274,14 +274,58 @@ fn give_player_bucket_item(player: &Player, hand: Hand, item: &'static Item) {
     player.inventory.set_stack_in_hand(hand, held_stack);
 }
 
+/// Which caller drives a bucket change. Only player changes take region permits;
+/// dispenser output keeps writing into protected cells as it did before.
+#[derive(Clone, Copy)]
+enum ChangeSource {
+    Player,
+    Dispenser,
+}
+
+/// Outcome of reserving the cell a change writes.
+enum CellReservation<'a> {
+    /// A protected cell, so the change must be skipped.
+    Denied,
+    /// The change may go ahead, holding the permit when one was reserved.
+    Allowed(Option<BreakPermit<'a>>),
+}
+
+/// Reserves `position` for a player change, so a region registration covering it
+/// cannot complete while the write runs. Only the write is reserved; the sounds,
+/// events and item swap around it touch no cell.
+#[must_use]
+fn reserve_cell<'a>(
+    world: &'a Arc<World>,
+    position: &BlockPos,
+    source: ChangeSource,
+) -> CellReservation<'a> {
+    match source {
+        ChangeSource::Player => match world.acquire_break_permit(position) {
+            Some(permit) => CellReservation::Allowed(Some(permit)),
+            None => CellReservation::Denied,
+        },
+        ChangeSource::Dispenser => CellReservation::Allowed(None),
+    }
+}
+
+/// Dispenser pickup. Dispenser changes take no region permit.
 pub(crate) fn try_pickup_fluid_at(
     world: &Arc<World>,
     block_pos: BlockPos,
 ) -> Option<&'static Item> {
+    try_pickup_fluid(world, block_pos, ChangeSource::Dispenser)
+}
+
+fn try_pickup_fluid(
+    world: &Arc<World>,
+    block_pos: BlockPos,
+    source: ChangeSource,
+) -> Option<&'static Item> {
     let (block, state) = world.get_block_and_state_id(&block_pos);
 
     if block == &Block::POWDER_SNOW {
-        // Only grant a filled bucket when the block was actually removed.
+        // Only grant a filled bucket when the block was actually removed; the break
+        // reserves the cell itself, so a protected one yields nothing.
         world.break_block(
             &block_pos,
             None,
@@ -292,12 +336,18 @@ pub(crate) fn try_pickup_fluid_at(
 
     if block.is_waterlogged(state) {
         let state_id = block.set_waterlogged(state, false).unwrap_or(state);
+        let CellReservation::Allowed(_permit) = reserve_cell(world, &block_pos, source) else {
+            return None;
+        };
         world.set_block_state(&block_pos, state_id, BlockFlags::NOTIFY_ALL);
         world.schedule_fluid_tick(&Fluid::WATER, block_pos, 5, TickPriority::Normal);
         return Some(&Item::WATER_BUCKET);
     }
 
     if state == Block::LAVA.default_state.id || state == Block::WATER.default_state.id {
+        let CellReservation::Allowed(_permit) = reserve_cell(world, &block_pos, source) else {
+            return None;
+        };
         world.set_block_state(
             &block_pos,
             Block::AIR.default_state.id,
@@ -349,6 +399,7 @@ fn try_place_powder_snow(
     world: &Arc<World>,
     pos: BlockPos,
     direction: BlockDirection,
+    source: ChangeSource,
 ) -> Option<BlockPos> {
     let state = world.get_block_state(&pos);
     let target_pos = if state.replaceable() {
@@ -360,6 +411,9 @@ fn try_place_powder_snow(
     if !target_state.is_air() && !target_state.is_liquid() && !target_state.replaceable() {
         return None;
     }
+    let CellReservation::Allowed(_permit) = reserve_cell(world, &target_pos, source) else {
+        return None;
+    };
     if !target_state.is_air() && !target_state.is_liquid() {
         world.break_block(&target_pos, None, BlockFlags::NOTIFY_ALL);
     }
@@ -383,12 +437,13 @@ fn try_place_liquid(
     pos: BlockPos,
     direction: BlockDirection,
     is_sneaking: bool,
+    source: ChangeSource,
 ) -> Option<BlockPos> {
     if item.id == Item::SULFUR_CUBE_BUCKET.id {
         return Some(pos.offset(direction.to_offset()));
     }
     if item.id == Item::POWDER_SNOW_BUCKET.id {
-        return try_place_powder_snow(world, pos, direction);
+        return try_place_powder_snow(world, pos, direction, source);
     }
 
     let (block, state) = world.get_block_and_state(&pos);
@@ -420,6 +475,11 @@ fn try_place_liquid(
     }
 
     if can_waterlog_target {
+        // Extinguishing the campfire or candles below is part of the placement, so
+        // reserve the cell before those effects run.
+        let CellReservation::Allowed(_permit) = reserve_cell(world, &place_pos, source) else {
+            return None;
+        };
         let state_id = if target_block.has_tag(&tag::Block::MINECRAFT_CAMPFIRES) {
             let mut props = pumpkin_data::block_properties::CampfireLikeProperties::from_state_id(
                 target_state.id,
@@ -460,6 +520,9 @@ fn try_place_liquid(
         return Some(place_pos);
     }
 
+    let CellReservation::Allowed(_permit) = reserve_cell(world, &place_pos, source) else {
+        return None;
+    };
     if !target_state.is_air() && !target_state.is_liquid() {
         world.break_block(&place_pos, None, BlockFlags::NOTIFY_ALL);
     }
@@ -544,9 +607,14 @@ pub(crate) fn dispense_filled_bucket_at(
     direction: BlockDirection,
     bucket_stack: &ItemStack,
 ) -> bool {
-    let Some(place_pos) =
-        try_place_liquid(world, bucket_stack.item, dispenser_pos, direction, false)
-    else {
+    let Some(place_pos) = try_place_liquid(
+        world,
+        bucket_stack.item,
+        dispenser_pos,
+        direction,
+        false,
+        ChangeSource::Dispenser,
+    ) else {
         return false;
     };
     finish_empty_filled_bucket(world, bucket_stack, place_pos, None);
@@ -579,7 +647,7 @@ impl ItemBehaviour for EmptyBucketItem {
 
         let block_pos = hit.block_pos;
 
-        let Some(filled_item) = try_pickup_fluid_at(&world, block_pos) else {
+        let Some(filled_item) = try_pickup_fluid(&world, block_pos, ChangeSource::Player) else {
             return;
         };
 
@@ -664,7 +732,14 @@ impl ItemBehaviour for FilledBucketItem {
         let direction = hit.direction;
         let is_sneaking = player.get_entity().is_sneaking();
 
-        let Some(place_pos) = try_place_liquid(&world, item, pos, direction, is_sneaking) else {
+        let Some(place_pos) = try_place_liquid(
+            &world,
+            item,
+            pos,
+            direction,
+            is_sneaking,
+            ChangeSource::Player,
+        ) else {
             return;
         };
 
