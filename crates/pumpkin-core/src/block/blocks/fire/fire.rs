@@ -132,6 +132,9 @@ impl FireBlock {
         }
         let odds = Self::get_burn_odds(block);
         if rand::rng().random_range(0..chance) < odds {
+            let Some(_permit) = world.acquire_break_permit(pos) else {
+                return;
+            };
             if let Some(server) = world.server.upgrade() {
                 let mut event = crate::plugin::api::events::block::block_burn::BlockBurnEvent {
                     world: world.clone(),
@@ -424,6 +427,9 @@ impl BlockBehaviour for FireBlock {
                                 new_fire_props.age = spread_age;
                                 let new_state_id = new_fire_props.to_state_id(&Block::FIRE);
 
+                                let Some(_permit) = world.acquire_break_permit(&offset_pos) else {
+                                    continue;
+                                };
                                 if let Some(server) = world.server.upgrade() {
                                     let mut event = crate::plugin::api::events::block::block_spread::BlockSpreadEvent::new(
                                         *pos,
