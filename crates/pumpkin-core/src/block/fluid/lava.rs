@@ -84,6 +84,9 @@ impl FlowingLava {
         if !Self::can_resolve_fire_state_without_loading(world, state_pos) {
             return;
         }
+        let Some(_permit) = world.acquire_break_permit(fire_pos) else {
+            return;
+        };
 
         let fire_state_id = if SoulFireBlock::is_soul_base(world.get_block(&state_pos.down())) {
             Block::SOUL_FIRE.default_state.id
