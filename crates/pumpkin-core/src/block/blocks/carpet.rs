@@ -264,8 +264,12 @@ impl BlockBehaviour for PaleMossCarpetBlock {
                 rng.random::<bool>()
             });
         if topper != Block::AIR.default_state.id {
+            let above = args.position.up();
+            let Some(_permit) = args.world.acquire_break_permit(&above) else {
+                return;
+            };
             args.world
-                .set_block_state(&args.position.up(), topper, BlockFlags::NOTIFY_ALL);
+                .set_block_state(&above, topper, BlockFlags::NOTIFY_ALL);
         }
     }
 
