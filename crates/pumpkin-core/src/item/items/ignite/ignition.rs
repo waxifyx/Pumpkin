@@ -26,12 +26,18 @@ impl Ignition {
         let state_id = world.get_block_state_id(&location);
 
         if let Some(new_state_id) = can_be_lit(block, state_id) {
+            let Some(_permit) = world.acquire_break_permit(&location) else {
+                return false;
+            };
             ignite_logic(world.clone(), location, new_state_id);
             return true;
         }
 
         let state_id = FireBlock.get_state_for_position(world, &fire_block, &fire_pos);
         if FireBlockBase::can_place_at(world, &fire_pos) {
+            let Some(_permit) = world.acquire_break_permit(&fire_pos) else {
+                return false;
+            };
             ignite_logic(world.clone(), fire_pos, state_id);
             return true;
         }
