@@ -7632,6 +7632,9 @@ impl World {
         neighbor_state_id: BlockStateId,
         flags: BlockFlags,
     ) {
+        let Some(_break_permit) = self.acquire_break_permit(block_pos) else {
+            return;
+        };
         let (block, block_state_id) = self.get_block_and_state_id(block_pos);
 
         if flags.contains(BlockFlags::SKIP_REDSTONE_WIRE_STATE_REPLACEMENT)
