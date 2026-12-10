@@ -33,6 +33,8 @@ world plugin {
     import scheduler;
     /// Provides world information and block manipulation.
     import %world;
+    /// Provides runtime-only protected block regions.
+    import protected-regions;
     /// Provides entity types and manipulation.
     import entity;
     /// Provides boss bar creation and management.
