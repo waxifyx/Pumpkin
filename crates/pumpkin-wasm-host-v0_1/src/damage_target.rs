@@ -157,6 +157,20 @@ struct TargetAdmission {
     server: Weak<Server>,
 }
 
+/// Builds the admission adapter for hits on targets this runtime registers.
+///
+/// A core body and a guest-registered target decide hits through the same optional
+/// `damage-admission` export, so both adapters stay weak and identically gated.
+pub(crate) fn target_admission(
+    plugin: &Arc<WasmPlugin>,
+    server: &Arc<Server>,
+) -> Arc<dyn TargetDamageAdmission> {
+    Arc::new(TargetAdmission {
+        plugin: Arc::downgrade(plugin),
+        server: Arc::downgrade(server),
+    })
+}
+
 impl TargetDamageAdmission for TargetAdmission {
     fn admit_damage(&self, request: TargetDamageRequest<'_>) -> bool {
         let Some(plugin) = self.plugin.upgrade() else {
@@ -225,10 +239,7 @@ impl Host for PluginHostState {
             return Ok(Err("target world is not attached to a server".to_string()));
         };
 
-        let admission = Arc::new(TargetAdmission {
-            plugin: Arc::downgrade(&plugin),
-            server: Arc::downgrade(&server),
-        });
+        let admission = target_admission(&plugin, &server);
         let lease = match world.register_damage_target(
             host_plugin.target_damage_owner(),
             target_id,

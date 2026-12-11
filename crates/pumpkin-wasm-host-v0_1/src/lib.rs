@@ -29,6 +29,7 @@ pub mod boss_bar;
 pub mod commands;
 pub mod common;
 pub mod context;
+pub mod core_slime;
 pub mod damage_admission;
 pub mod damage_attribution;
 pub mod damage_target;

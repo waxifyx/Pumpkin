@@ -41,6 +41,8 @@ world plugin {
     import damage-attribution;
     /// Provides runtime-only damage-target registration.
     import damage-target;
+    /// Provides runtime-only creation of ephemeral core slime hitboxes.
+    import core-slime;
     /// Provides entity types and manipulation.
     import entity;
     /// Provides boss bar creation and management.

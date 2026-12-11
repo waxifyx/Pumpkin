@@ -79,6 +79,8 @@ use std::sync::OnceLock;
 pub mod block;
 /// Plugin command registration and handling utilities.
 pub mod commands;
+/// Dedicated ephemeral core slime hitbox preparation and publication.
+pub mod core_slime;
 #[cfg(feature = "damage-admission")]
 /// Optional damage-admission export types.
 pub mod damage_admission;

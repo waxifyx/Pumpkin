@@ -66,6 +66,7 @@ bindgen!({
         "pumpkin:plugin/world@0.1.0.[method]world.set-thundering": async | store | trappable,
         "pumpkin:plugin/world@0.1.0.[method]world.spawn-entity": async | store | trappable,
         "pumpkin:plugin/world@0.1.0.[method]world.strike-lightning": async | store | trappable,
+        "pumpkin:plugin/core-slime@0.1.0.[method]core-body.publish": async | store | trappable,
         "pumpkin:plugin/block-entity@0.1.0.[method]container-block-entity.set-stack": async | trappable,
         "pumpkin:plugin/boss-bar@0.1.0.[drop]boss-bar": async | trappable,
         "pumpkin:plugin/boss-bar@0.1.0.[method]boss-bar.add-player": async | trappable,
