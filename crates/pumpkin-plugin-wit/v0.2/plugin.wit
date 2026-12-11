@@ -38,6 +38,10 @@ world plugin {
     import protected-regions;
     /// Provides read-only names for loaded blocks.
     import loaded-blocks;
+    /// Provides runtime-only damage-target registrations.
+    import damage-target;
+    /// Provides runtime-only core slime hitbox creation.
+    import core-slime;
     /// Provides entity types and manipulation.
     import entity;
     /// Provides boss bar creation and management.

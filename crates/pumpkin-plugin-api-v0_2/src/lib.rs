@@ -23,8 +23,10 @@ use std::sync::{Arc, OnceLock};
 pub use registry::LocalBoxFuture;
 
 pub mod block;
+pub mod core_slime;
 #[cfg(feature = "damage-admission")]
 pub mod damage_admission;
+pub mod damage_target;
 pub mod datapack;
 pub mod enchantment;
 mod ext;

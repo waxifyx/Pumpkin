@@ -10,10 +10,12 @@ use pumpkin_wasm_host_common::state::FromResource;
 
 use crate::bindings::PluginPre;
 use pumpkin_core::plugin::PluginMetadata;
+use pumpkin_core::world::TargetDamageOwnerId;
 use pumpkin_wasm_host_common::{
     concurrent_store::{LegacyGuestScope, LegacySyncReentry},
     plugin::PluginInitError,
     state::PluginHostState,
+    target_damage_owner::next_target_damage_owner,
 };
 use wasmtime::component::{Accessor, HasSelf, InstancePre, Linker, Resource};
 use wasmtime::{Engine, Store};
@@ -26,7 +28,9 @@ pub mod boss_bar;
 pub mod commands;
 pub mod common;
 pub mod context;
+pub mod core_slime;
 pub mod damage_admission;
+pub mod damage_target;
 pub mod datapack;
 pub mod display;
 pub mod enchantment;
@@ -64,6 +68,7 @@ pub enum Plugin {
     Wasm(
         Box<bindings::Plugin>,
         Option<damage_admission::DamageAdmission>,
+        TargetDamageOwnerId,
     ),
     Native(Arc<bindings::native::Plugin>),
 }
@@ -73,7 +78,16 @@ impl Plugin {
     #[must_use]
     pub const fn damage_admission(&self) -> Option<damage_admission::DamageAdmission> {
         match self {
-            Self::Wasm(_, damage_admission) => *damage_admission,
+            Self::Wasm(_, damage_admission, _) => *damage_admission,
+            Self::Native(_) => None,
+        }
+    }
+
+    /// Returns the owner id of this runtime's damage-target registrations.
+    #[must_use]
+    pub const fn target_damage_owner(&self) -> Option<TargetDamageOwnerId> {
+        match self {
+            Self::Wasm(_, _, owner) => Some(*owner),
             Self::Native(_) => None,
         }
     }
@@ -105,7 +119,7 @@ impl Plugin {
         guest: &mut LegacyGuestScope<'_, PluginHostState>,
     ) -> wasmtime::Result<()> {
         match self {
-            Self::Wasm(plugin, _) => guest.call(plugin.func_init_plugin(), ()).await,
+            Self::Wasm(plugin, _, _) => guest.call(plugin.func_init_plugin(), ()).await,
             Self::Native(plugin) => {
                 let plugin = Arc::clone(plugin);
                 guest
@@ -120,7 +134,7 @@ impl Plugin {
         guest: &mut LegacyGuestScope<'_, PluginHostState>,
     ) -> wasmtime::Result<PluginMetadata> {
         let metadata = match self {
-            Self::Wasm(plugin, _) => {
+            Self::Wasm(plugin, _, _) => {
                 guest
                     .call(plugin.pumpkin_plugin_metadata().func_get_metadata(), ())
                     .await?
@@ -149,7 +163,7 @@ impl Plugin {
         context: Resource<pumpkin::plugin::context::Context>,
     ) -> wasmtime::Result<Result<(), String>> {
         match self {
-            Self::Wasm(plugin, _) => guest
+            Self::Wasm(plugin, _, _) => guest
                 .call(plugin.func_on_load(), (context,))
                 .await
                 .map(|(result,)| result),
@@ -168,7 +182,7 @@ impl Plugin {
         context: Resource<pumpkin::plugin::context::Context>,
     ) -> wasmtime::Result<Result<(), String>> {
         match self {
-            Self::Wasm(plugin, _) => guest
+            Self::Wasm(plugin, _, _) => guest
                 .call(plugin.func_on_unload(), (context,))
                 .await
                 .map(|(result,)| result),
@@ -188,7 +202,7 @@ impl Plugin {
         message: Vec<u8>,
     ) -> wasmtime::Result<Result<Vec<u8>, String>> {
         match self {
-            Self::Wasm(plugin, _) => {
+            Self::Wasm(plugin, _, _) => {
                 let function = *plugin.func_handle_ipc_message().func();
                 guest
                     .call_func::<(String, Vec<u8>), (Result<Vec<u8>, String>,)>(
@@ -216,7 +230,7 @@ impl Plugin {
         server: Resource<pumpkin::plugin::server::Server>,
     ) -> wasmtime::Result<()> {
         match self {
-            Self::Wasm(plugin, _) => {
+            Self::Wasm(plugin, _, _) => {
                 guest
                     .call(plugin.func_handle_task(), (handler_id, server))
                     .await
@@ -238,7 +252,7 @@ impl Plugin {
         event: Resource<pumpkin::plugin::event::Event>,
     ) -> wasmtime::Result<()> {
         match self {
-            Self::Wasm(plugin, _) => {
+            Self::Wasm(plugin, _, _) => {
                 let function = *plugin.func_handle_event().func();
                 guest
                     .call_func::<(
@@ -268,7 +282,7 @@ impl Plugin {
         args: Resource<pumpkin::plugin::command::ConsumedArgs>,
     ) -> wasmtime::Result<Result<i32, pumpkin::plugin::command::CommandError>> {
         match self {
-            Self::Wasm(plugin, _) => guest
+            Self::Wasm(plugin, _, _) => guest
                 .call(
                     plugin.func_handle_command(),
                     (handler_id, sender, server, args),
@@ -295,7 +309,7 @@ impl Plugin {
         request: pumpkin::plugin::command::SuggestionRequest,
     ) -> wasmtime::Result<pumpkin::plugin::command::CommandSuggestions> {
         match self {
-            Self::Wasm(plugin, _) => guest
+            Self::Wasm(plugin, _, _) => guest
                 .call(
                     plugin.func_handle_command_suggestion(),
                     (handler_id, sender, server, request),
@@ -321,7 +335,7 @@ impl Plugin {
         entity: Resource<pumpkin::plugin::world::Entity>,
     ) -> wasmtime::Result<()> {
         match self {
-            Self::Wasm(plugin, _) => {
+            Self::Wasm(plugin, _, _) => {
                 guest
                     .call(
                         plugin.func_handle_ai_goal_start(),
@@ -348,7 +362,7 @@ impl Plugin {
         entity: Resource<pumpkin::plugin::world::Entity>,
     ) -> wasmtime::Result<()> {
         match self {
-            Self::Wasm(plugin, _) => {
+            Self::Wasm(plugin, _, _) => {
                 guest
                     .call(plugin.func_handle_ai_goal_tick(), (goal_id, server, entity))
                     .await
@@ -372,7 +386,7 @@ impl Plugin {
         entity: Resource<pumpkin::plugin::world::Entity>,
     ) -> wasmtime::Result<()> {
         match self {
-            Self::Wasm(plugin, _) => {
+            Self::Wasm(plugin, _, _) => {
                 guest
                     .call(plugin.func_handle_ai_goal_stop(), (goal_id, server, entity))
                     .await
@@ -396,7 +410,7 @@ impl Plugin {
         buffer: Resource<pumpkin::plugin::world::ChunkBuffer>,
     ) -> wasmtime::Result<()> {
         match self {
-            Self::Wasm(plugin, _) => {
+            Self::Wasm(plugin, _, _) => {
                 guest
                     .call(
                         plugin.func_handle_generate_phase(),
@@ -939,7 +953,11 @@ pub async fn init_plugin(
         .clone_from(&metadata.permissions);
 
     Ok((
-        Plugin::Wasm(Box::new(plugin), damage_admission),
+        Plugin::Wasm(
+            Box::new(plugin),
+            damage_admission,
+            next_target_damage_owner(),
+        ),
         store,
         metadata,
     ))

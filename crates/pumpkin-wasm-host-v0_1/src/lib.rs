@@ -8,18 +8,11 @@ use pumpkin_core::plugin::PluginMetadata;
 use pumpkin_core::world::TargetDamageOwnerId;
 use pumpkin_wasm_host_common::{
     concurrent_store::LegacySyncReentry, plugin::PluginInitError, state::PluginHostState,
+    target_damage_owner::next_target_damage_owner,
 };
 use std::ops::Deref;
-use std::sync::atomic::{AtomicU64, Ordering};
 use wasmtime::component::{HasSelf, InstancePre, Linker};
 use wasmtime::{Engine, Store};
-
-/// Owner ids are unique per loaded plugin runtime and never reused.
-static NEXT_TARGET_DAMAGE_OWNER: AtomicU64 = AtomicU64::new(1);
-
-fn next_target_damage_owner() -> TargetDamageOwnerId {
-    TargetDamageOwnerId::new(NEXT_TARGET_DAMAGE_OWNER.fetch_add(1, Ordering::Relaxed))
-}
 
 mod bindings;
 
