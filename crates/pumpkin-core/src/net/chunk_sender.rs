@@ -30,6 +30,27 @@ const MAX_ENCODE_ATTEMPTS: u8 = 3;
 /// Ticks a chunk cancelled by `ChunkSend` waits before it is offered again.
 const CANCELLED_RETRY_TICKS: u64 = 20;
 
+/// Encodes a chunk's plain Java payload, packet id included.
+pub fn encode_base_payload(
+    chunk: &Arc<ChunkData>,
+    anti_xray: &AntiXray,
+) -> Option<BaseEncodedChunk> {
+    let mut chunk_buf = Vec::with_capacity(32 * 1024);
+    chunk_buf
+        .write_var_int(&VarInt(CChunkData::to_id(CURRENT_MC_VERSION)))
+        .ok()?;
+    let info = CChunkData(chunk)
+        .write_packet_data_with_presets(&mut chunk_buf, &CURRENT_MC_VERSION, anti_xray)
+        .ok()?;
+
+    Some(BaseEncodedChunk {
+        payload: Bytes::from(chunk_buf),
+        info,
+        chunk_ref: Arc::downgrade(chunk),
+        version: chunk.version.load(std::sync::atomic::Ordering::Relaxed),
+    })
+}
+
 pub struct PreparedChunk {
     pub position: Vector2<i32>,
     pub chunk: SyncChunk,
@@ -96,6 +117,9 @@ pub struct EncodedChunk {
 }
 
 impl EncodedChunk {
+    /// Length of the packet id varint that opens every encoded chunk payload.
+    pub const ID_LEN: usize = 1;
+
     #[must_use]
     pub fn is_fresh_for(&self, candidate: &PreparedChunk) -> bool {
         let Some(held) = self.chunk_ref.upgrade() else {
@@ -103,6 +127,28 @@ impl EncodedChunk {
         };
 
         self.position == candidate.position && Arc::ptr_eq(&held, &candidate.chunk)
+    }
+}
+
+/// Serialized payload shared by every player with identical settings.
+///
+/// `version` is the chunk's block-write counter when the bytes were produced: a later write
+/// invalidates the entry without taking the chunk's locks.
+pub struct BaseEncodedChunk {
+    pub payload: Bytes,
+    /// Section layout recorded while serializing, reused by the obfuscation pass.
+    pub info: crate::antixray::ChunkPacketInfo,
+    chunk_ref: Weak<ChunkData>,
+    version: u64,
+}
+
+impl BaseEncodedChunk {
+    #[must_use]
+    pub fn is_fresh_for(&self, chunk: &Arc<ChunkData>) -> bool {
+        self.chunk_ref
+            .upgrade()
+            .is_some_and(|held| Arc::ptr_eq(&held, chunk))
+            && self.version == chunk.version.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -156,6 +202,12 @@ impl ChunkSender {
             send_quota: 0.0,
             max_in_flight: 1,
         }
+    }
+
+    /// Whether this chunk was already queued to the client.
+    #[must_use]
+    pub fn is_sent(&self, position: Vector2<i32>) -> bool {
+        self.sent_chunks.contains(&position)
     }
 
     pub fn reset(&mut self) {
@@ -559,10 +611,11 @@ impl ChunkSender {
 
     /// Encodes chunks for one player with anti-xray applied.
     ///
-    /// The shared cache cannot be used here: its payloads are identical for every viewer,
-    /// while obfuscation is per player.
+    /// The unobfuscated payload is shared through `base_cache`; obfuscation copies it before
+    /// rewriting, so the shared bytes are never mutated.
     pub fn encode_batch_anti_xray(
         batch: &PreparedBatch,
+        base_cache: &dashmap::DashMap<Vector2<i32>, Arc<BaseEncodedChunk>>,
         anti_xray: &AntiXray,
         level: &Level,
     ) -> Vec<EncodedChunk> {
@@ -570,33 +623,39 @@ impl ChunkSender {
             .chunks
             .par_iter()
             .filter_map(|candidate| {
+                let pos = candidate.position;
                 let chunk = &candidate.chunk;
-                let mut chunk_buf = Vec::with_capacity(32 * 1024);
-                if chunk_buf
-                    .write_var_int(&VarInt(CChunkData::to_id(CURRENT_MC_VERSION)))
-                    .is_err()
-                {
-                    return None;
-                }
-                if CChunkData(chunk)
-                    .write_packet_data_with_anti_xray(
-                        &mut chunk_buf,
-                        &CURRENT_MC_VERSION,
-                        anti_xray,
-                        level,
-                    )
-                    .is_err()
-                {
-                    return None;
-                }
+                let base = Self::cache_base_payload(base_cache, pos, chunk, anti_xray)?;
+
+                let mut obfuscated = base.payload.to_vec();
+                let (_, payload) = obfuscated.split_at_mut(EncodedChunk::ID_LEN);
+                anti_xray.obfuscate(payload, chunk, &base.info, level);
 
                 Some(EncodedChunk {
-                    position: candidate.position,
-                    payload: Bytes::from(chunk_buf),
+                    position: pos,
+                    payload: Bytes::from(obfuscated),
                     chunk_ref: Arc::downgrade(chunk),
                 })
             })
             .collect()
+    }
+
+    /// Returns the shared plain payload for `chunk`, encoding it when absent or stale.
+    pub fn cache_base_payload(
+        cache: &dashmap::DashMap<Vector2<i32>, Arc<BaseEncodedChunk>>,
+        pos: Vector2<i32>,
+        chunk: &Arc<ChunkData>,
+        anti_xray: &AntiXray,
+    ) -> Option<Arc<BaseEncodedChunk>> {
+        if let Some(cached) = cache.get(&pos)
+            && cached.is_fresh_for(chunk)
+        {
+            return Some(Arc::clone(cached.value()));
+        }
+
+        let base = Arc::new(encode_base_payload(chunk, anti_xray)?);
+        cache.insert(pos, Arc::clone(&base));
+        Some(base)
     }
 
     /// Chunks `encode_batch` dropped stay pending, retried a bounded number of times.

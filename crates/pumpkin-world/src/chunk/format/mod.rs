@@ -510,6 +510,7 @@ impl ChunkData {
             z: position.y,
             // This chunk is read from disk, so it has not been modified
             dirty: AtomicBool::new(false),
+            version: std::sync::atomic::AtomicU64::new(0),
             block_ticks: ChunkTickScheduler::from_iter(block_ticks),
             fluid_ticks: ChunkTickScheduler::from_iter(fluid_ticks),
             pending_block_entities: std::sync::Mutex::new(block_entities),
@@ -1206,6 +1207,7 @@ impl ChunkData {
             x: position.x,
             z: position.y,
             dirty: AtomicBool::new(false),
+            version: std::sync::atomic::AtomicU64::new(0),
             block_ticks: ChunkTickScheduler::from_iter(block_ticks),
             fluid_ticks: ChunkTickScheduler::from_iter(fluid_ticks),
             pending_block_entities: std::sync::Mutex::new(block_entities),

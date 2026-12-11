@@ -3600,6 +3600,13 @@ impl Player {
                         .anti_xray
                         .as_ref()
                         .filter(|anti_xray| anti_xray.should_modify(server, self));
+                    // A superseded dispatch can leave a sent chunk in the batch. Skipping it
+                    // avoids re-encoding a packet the client already has.
+                    if let Ok(sender) = self.chunk_sender.lock() {
+                        batch
+                            .chunks
+                            .retain(|candidate| !sender.is_sent(candidate.position));
+                    }
                     let encoded = anti_xray.map_or_else(
                         || {
                             crate::net::ChunkSender::encode_batch_shared(
@@ -3610,6 +3617,7 @@ impl Player {
                         |anti_xray| {
                             crate::net::ChunkSender::encode_batch_anti_xray(
                                 &batch,
+                                &world.anti_xray_base_cache,
                                 anti_xray,
                                 &world.level,
                             )

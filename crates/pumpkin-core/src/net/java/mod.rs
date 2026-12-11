@@ -166,6 +166,36 @@ pub struct JavaClient {
     suspend_flushing: Arc<AtomicBool>,
 }
 
+/// Encodes one chunk for a viewer, obfuscating when anti-xray applies to them.
+fn encode_chunk_payload(
+    chunk: &SyncChunk,
+    world: &crate::world::World,
+    anti_xray: Option<&crate::antixray::AntiXray>,
+) -> Result<Bytes, String> {
+    let Some(anti_xray) = anti_xray else {
+        let mut buf = Vec::with_capacity(32 * 1024);
+        buf.write_var_int(&VarInt(CChunkData::to_id(CURRENT_MC_VERSION)))
+            .map_err(|err| err.to_string())?;
+        CChunkData(chunk)
+            .write_packet_data(&mut buf, &CURRENT_MC_VERSION)
+            .map_err(|err| err.to_string())?;
+        return Ok(Bytes::from(buf));
+    };
+
+    // Shared plain bytes, obfuscated into a private copy.
+    let base = crate::net::chunk_sender::ChunkSender::cache_base_payload(
+        &world.anti_xray_base_cache,
+        Vector2::new(chunk.x, chunk.z),
+        chunk,
+        anti_xray,
+    )
+    .ok_or_else(|| "Failed to cache chunk data".to_string())?;
+    let mut buf = base.payload.to_vec();
+    let (_, payload) = buf.split_at_mut(crate::net::chunk_sender::EncodedChunk::ID_LEN);
+    anti_xray.obfuscate(payload, chunk, &base.info, &world.level);
+    Ok(Bytes::from(buf))
+}
+
 impl JavaClient {
     #[must_use]
     pub fn from_pending(
@@ -414,28 +444,13 @@ impl JavaClient {
             let mut serialized = Vec::with_capacity(valid_chunks.len());
             for chunk in valid_chunks {
                 let pos = Vector2::new(chunk.x, chunk.z);
-                let mut buf = Vec::with_capacity(32 * 1024);
-                if let Err(err) = buf.write_var_int(&VarInt(CChunkData::to_id(CURRENT_MC_VERSION)))
-                {
-                    error!("Failed to write chunk data id: {err:?}");
-                    serialized.push((pos, None));
-                    continue;
+                match encode_chunk_payload(&chunk, &world, anti_xray) {
+                    Ok(payload) => serialized.push((pos, Some(payload))),
+                    Err(err) => {
+                        error!("Failed to write chunk data: {err}");
+                        serialized.push((pos, None));
+                    }
                 }
-                let encoded = match anti_xray {
-                    Some(anti_xray) => CChunkData(&chunk).write_packet_data_with_anti_xray(
-                        &mut buf,
-                        &CURRENT_MC_VERSION,
-                        anti_xray,
-                        &world.level,
-                    ),
-                    None => CChunkData(&chunk).write_packet_data(&mut buf, &CURRENT_MC_VERSION),
-                };
-                if let Err(err) = encoded {
-                    error!("Failed to write chunk data: {err:?}");
-                    serialized.push((pos, None));
-                    continue;
-                }
-                serialized.push((pos, Some(Bytes::from(buf))));
             }
             let _ = tx.send(serialized);
         });

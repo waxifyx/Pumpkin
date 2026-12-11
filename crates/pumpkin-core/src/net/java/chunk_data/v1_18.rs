@@ -9,7 +9,6 @@ use pumpkin_util::version::JavaMinecraftVersion;
 use pumpkin_world::chunk::ChunkData;
 use pumpkin_world::chunk::format::LightContainer;
 use pumpkin_world::chunk::palette::NetworkPalette;
-use pumpkin_world::level::Level;
 use std::io::Write;
 
 /// Serializes chunk data for Minecraft 1.18+ through 26.2+.
@@ -18,17 +17,27 @@ pub fn write_chunk_data(
     write: impl Write,
     version: &JavaMinecraftVersion,
 ) -> Result<(), WritingError> {
-    write_chunk_data_with_anti_xray(chunk, write, version, None)
+    write_chunk_data_inner(chunk, write, *version, None).map(|_| ())
 }
 
-/// Serializes chunk data, optionally obfuscating hidden blocks for one player.
+/// Serializes chunk data with the anti-xray preset states in every obfuscated section's palette,
+/// so a later in-place obfuscation pass can reference them without resizing the palette.
+pub fn write_chunk_data_with_presets(
+    chunk: &ChunkData,
+    write: impl Write,
+    version: &JavaMinecraftVersion,
+    anti_xray: &AntiXray,
+) -> Result<ChunkPacketInfo, WritingError> {
+    write_chunk_data_inner(chunk, write, *version, Some(anti_xray))
+}
+
 #[expect(clippy::too_many_lines)]
-pub fn write_chunk_data_with_anti_xray(
+fn write_chunk_data_inner(
     chunk: &ChunkData,
     mut write: impl Write,
-    version: &JavaMinecraftVersion,
-    anti_xray: Option<(&AntiXray, &Level)>,
-) -> Result<(), WritingError> {
+    version: JavaMinecraftVersion,
+    anti_xray: Option<&AntiXray>,
+) -> Result<ChunkPacketInfo, WritingError> {
     write.write_i32_be(chunk.x)?;
     write.write_i32_be(chunk.z)?;
 
@@ -36,7 +45,7 @@ pub fn write_chunk_data_with_anti_xray(
         .heightmap
         .lock()
         .map_err(|_| WritingError::Message("heightmap lock poisoned".into()))?;
-    if version >= &JavaMinecraftVersion::V_1_21_5 {
+    if version >= JavaMinecraftVersion::V_1_21_5 {
         write.write_var_int(&VarInt(3))?; // Map size
 
         let mut write_heightmap = |index: i32, data: &[i64]| -> Result<(), WritingError> {
@@ -77,13 +86,13 @@ pub fn write_chunk_data_with_anti_xray(
                 pumpkin_nbt::tag::NbtTag::LongArray(mbnl.to_vec()),
             );
         }
-        write_compound_nbt(&mut write, &comp, *version)?;
+        write_compound_nbt(&mut write, &comp, version)?;
     }
     drop(heightmaps);
 
+    let mut packet_info = ChunkPacketInfo::new(chunk.section.count);
     {
         let mut blocks_and_biomes_buf = Vec::new();
-        let mut packet_info = anti_xray.map(|_| ChunkPacketInfo::new(chunk.section.count));
         let block_sections = chunk
             .section
             .block_sections
@@ -102,24 +111,21 @@ pub fn write_chunk_data_with_anti_xray(
         {
             let non_empty_block_count = block_palette.non_air_block_count() as i16;
             blocks_and_biomes_buf.write_i16_be(non_empty_block_count)?;
-            if version >= &JavaMinecraftVersion::V_26_1 {
+            if version >= JavaMinecraftVersion::V_26_1 {
                 // New in 26.1, fluid count
                 let liquid_count = block_palette.liquid_block_count() as i16;
                 blocks_and_biomes_buf.write_i16_be(liquid_count)?;
             }
 
             let section_y = (chunk.section.min_y >> 4) + section_index as i32;
-            let mut preset_values = Vec::new();
-            if let Some((anti_xray, _)) = anti_xray
-                && let Some(presets) = anti_xray.get_preset_block_states(section_y)
-            {
-                preset_values.extend_from_slice(presets);
-            }
-            let modify = !preset_values.is_empty();
+            let presets = anti_xray
+                .and_then(|anti_xray| anti_xray.get_preset_block_states(section_y))
+                .unwrap_or_default();
+            let modify = !presets.is_empty();
 
             let block_network = if modify {
                 let mut unique = Vec::new();
-                for &preset in &preset_values {
+                for &preset in presets {
                     if !unique.contains(&preset) {
                         unique.push(preset);
                     }
@@ -151,7 +157,7 @@ pub fn write_chunk_data_with_anti_xray(
             }
 
             // Record where the first packed long starts, after any list length prefix.
-            if version <= &JavaMinecraftVersion::V_1_21_4 {
+            if version <= JavaMinecraftVersion::V_1_21_4 {
                 blocks_and_biomes_buf
                     .write_var_int(&(block_network.packed_data.len() as i32).into())?;
             }
@@ -160,40 +166,19 @@ pub fn write_chunk_data_with_anti_xray(
                 blocks_and_biomes_buf.write_i64_be(*packed)?;
             }
 
-            if let Some(info) = packet_info.as_mut()
-                && modify
-            {
+            if anti_xray.is_some() && modify {
                 let palette = match &block_network.palette {
                     NetworkPalette::Single(registry_id) => Some(vec![*registry_id]),
                     NetworkPalette::Indirect(palette) => Some(palette.to_vec()),
                     NetworkPalette::Direct => None,
                 };
-                let below_top = (section_index > 0).then(|| {
-                    let below = &block_sections[section_index - 1];
-                    let mut layer = [0u16; 256];
-                    for z in 0..16 {
-                        for x in 0..16 {
-                            layer[z * 16 + x] = below.get(x, 15, z).as_u16();
-                        }
-                    }
-                    layer
-                });
-                let above_bottom = block_sections.get(section_index + 1).map(|above| {
-                    let mut layer = [0u16; 256];
-                    for z in 0..16 {
-                        for x in 0..16 {
-                            layer[z * 16 + x] = above.get(x, 0, z).as_u16();
-                        }
-                    }
-                    layer
-                });
-                info.sections[section_index] = Some(SectionPacketInfo {
+                packet_info.sections[section_index] = Some(SectionPacketInfo {
                     bits_per_entry: block_network.bits_per_entry,
                     palette,
                     packed_data_offset,
-                    preset_values,
-                    below_top,
-                    above_bottom,
+                    preset_values: presets.to_vec(),
+                    below_top: section_layer(&block_sections, section_index, false),
+                    above_bottom: section_layer(&block_sections, section_index, true),
                 });
             }
 
@@ -220,7 +205,7 @@ pub fn write_chunk_data_with_anti_xray(
                 NetworkPalette::Direct => {}
             }
 
-            if version <= &JavaMinecraftVersion::V_1_21_4 {
+            if version <= JavaMinecraftVersion::V_1_21_4 {
                 blocks_and_biomes_buf.write_list(&biome_network.packed_data, |buf, &packed| {
                     buf.write_i64_be(packed)
                 })?;
@@ -230,7 +215,7 @@ pub fn write_chunk_data_with_anti_xray(
                 }
             }
 
-            if version == &JavaMinecraftVersion::V_1_21_5 {
+            if version == JavaMinecraftVersion::V_1_21_5 {
                 let block_storage_len = block_network.packed_data.len() as i32;
                 let biome_storage_len = biome_network.packed_data.len() as i32;
                 zero_bytes_count += VarInt(block_storage_len).written_size()
@@ -241,11 +226,7 @@ pub fn write_chunk_data_with_anti_xray(
         drop(block_sections);
         drop(biome_sections);
 
-        if let (Some((anti_xray, level)), Some(info)) = (anti_xray, packet_info) {
-            anti_xray.obfuscate(&mut blocks_and_biomes_buf, &info, chunk, level);
-        }
-
-        if version == &JavaMinecraftVersion::V_1_21_5 && zero_bytes_count > 0 {
+        if version == JavaMinecraftVersion::V_1_21_5 && zero_bytes_count > 0 {
             blocks_and_biomes_buf.resize(blocks_and_biomes_buf.len() + zero_bytes_count, 0);
         }
 
@@ -287,7 +268,7 @@ pub fn write_chunk_data_with_anti_xray(
         client_nbt.child_tags.remove("LootTableSeed");
         client_nbt.child_tags.remove("PumpkinCustomData");
         client_nbt.child_tags.remove("BukkitValues");
-        write_compound_nbt(&mut write, &client_nbt, *version)?;
+        write_compound_nbt(&mut write, &client_nbt, version)?;
     }
 
     {
@@ -330,19 +311,20 @@ pub fn write_chunk_data_with_anti_xray(
         block_light_empty_mask |= 1 << (num_sections + 1);
 
         // Trust edges (1.18 - 1.19.4; removed in 1.20)
-        if version < &JavaMinecraftVersion::V_1_20 {
+        if version < JavaMinecraftVersion::V_1_20 {
             write.write_bool(true)?;
         }
 
         // Write Sky Light Mask
-        BitSet(Box::new([sky_light_mask as i64])).encode_with_version(&mut write, version)?;
+        BitSet(Box::new([sky_light_mask as i64])).encode_with_version(&mut write, &version)?;
         // Write Block Light Mask
-        BitSet(Box::new([block_light_mask as i64])).encode_with_version(&mut write, version)?;
+        BitSet(Box::new([block_light_mask as i64])).encode_with_version(&mut write, &version)?;
         // Write Empty Sky Light Mask
-        BitSet(Box::new([sky_light_empty_mask as i64])).encode_with_version(&mut write, version)?;
+        BitSet(Box::new([sky_light_empty_mask as i64]))
+            .encode_with_version(&mut write, &version)?;
         // Write Empty Block Light Mask
         BitSet(Box::new([block_light_empty_mask as i64]))
-            .encode_with_version(&mut write, version)?;
+            .encode_with_version(&mut write, &version)?;
 
         let light_data_size: VarInt = VarInt(LightContainer::ARRAY_SIZE as i32);
 
@@ -365,5 +347,26 @@ pub fn write_chunk_data_with_anti_xray(
         }
     }
 
-    Ok(())
+    Ok(packet_info)
+}
+
+/// One horizontal boundary layer of a section, used for edge visibility.
+fn section_layer(
+    sections: &[pumpkin_world::chunk::palette::BlockPalette],
+    section_index: usize,
+    upper_of_below: bool,
+) -> Option<[u16; 256]> {
+    let section = if upper_of_below {
+        sections.get(section_index.checked_add(1)?)?
+    } else {
+        sections.get(section_index.checked_sub(1)?)?
+    };
+    let y = if upper_of_below { 0 } else { 15 };
+    let mut layer = [0u16; 256];
+    for z in 0..16 {
+        for x in 0..16 {
+            layer[z * 16 + x] = section.get(x, y, z).as_u16();
+        }
+    }
+    Some(layer)
 }

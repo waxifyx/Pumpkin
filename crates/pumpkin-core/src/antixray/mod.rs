@@ -308,8 +308,8 @@ impl AntiXray {
     pub fn obfuscate(
         &self,
         buffer: &mut [u8],
-        info: &ChunkPacketInfo,
         chunk: &ChunkData,
+        info: &ChunkPacketInfo,
         level: &Level,
     ) {
         let min_section_y = chunk.section.min_y >> 4;
