@@ -540,6 +540,46 @@ impl Level {
             .contains_key(&chunk)
     }
 
+    /// Runs `f` only while `chunk` is loaded and retained by a watcher or direct ticket,
+    /// holding the state an unload changes until `f` returns.
+    ///
+    /// Same locks and synchronous contract as [`Self::with_chunk_retention`]; returns
+    /// `None` without running `f` when the chunk is not retained.
+    pub fn with_loaded_retained_chunk<R>(
+        &self,
+        chunk: &Vector2<i32>,
+        f: impl FnOnce() -> R,
+    ) -> Option<R> {
+        self.with_chunk_retention(chunk, |retained| retained.then(f))
+    }
+
+    /// Runs `f` with whether `chunk` is loaded and retained by a watcher or direct ticket,
+    /// holding the state an unload changes until `f` returns.
+    ///
+    /// The loaded-chunk guard stops the scheduler unpublishing the chunk. The watcher
+    /// [`Entry`] and the loading ticket guard hold the shard even when the watcher key is
+    /// absent, so a concurrent watcher insertion or ticket change cannot make the chunk
+    /// retained between the check and anything `f` removes. When the loaded key is absent
+    /// it holds no shard, but retention is still stable false because both its sources
+    /// are locked. Callers use this without loading a chunk. `f` runs synchronously under
+    /// those locks and must not call back into `Level`.
+    pub fn with_chunk_retention<R>(&self, chunk: &Vector2<i32>, f: impl FnOnce(bool) -> R) -> R {
+        let loaded = self.loaded_chunks.get(chunk);
+        let watchers = self.chunk_watchers.entry(*chunk);
+        let loading = self
+            .chunk_loading
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let retained = loaded.is_some()
+            && (matches!(&watchers, Entry::Occupied(entry) if *entry.get() != 0)
+                || loading.ticket.contains_key(chunk));
+        let value = f(retained);
+        drop(loading);
+        drop(watchers);
+        drop(loaded);
+        value
+    }
+
     pub fn clean_entity_chunks(
         self: &Arc<Self>,
         chunks: impl IntoIterator<Item = impl std::borrow::Borrow<Vector2<i32>>>,

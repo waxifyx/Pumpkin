@@ -1,11 +1,15 @@
 //! Runtime-only creation of the ephemeral slime that gives a structure core its hitbox.
 //!
 //! `prepare` allocates the body, installs the damage registration, and binds the store
-//! resource; `publish` adds the body to the world. The lifecycle state is shared so a
+//! resource; `publish` adds the body to the world only while its chunk is still loaded
+//! and retained, so a guest probe that loses a chunk-unload race is refused with a
+//! retryable error instead of orphaning the body. The lifecycle state is shared so a
 //! guest drop, a concurrent store teardown, or a lost publish future cannot orphan the
 //! body: whatever owner finishes last removes the exact entity before releasing the
-//! lease. Locks are held only for state transitions, never across the blocking spawn or
-//! world calls, so reentrant admission callbacks cannot deadlock publication.
+//! lease. The lifecycle lock is held only for state transitions; publication holds the
+//! chunk's retention guard across the synchronous spawn in the blocking worker, never
+//! across the store's await or a guest callback, so reentrant admission callbacks cannot
+//! deadlock publication.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
@@ -31,6 +35,13 @@ use crate::{
 const CORE_EDGE: f32 = 7.0;
 /// Vanilla's absolute world-coordinate limit, matching the command position guard.
 const MAX_ABSOLUTE_COORDINATE: f64 = 30_000_000.0;
+
+/// Outcome of the blocking publication step.
+enum SpawnOutcome {
+    Published,
+    Released,
+    Unavailable,
+}
 
 enum Phase {
     /// The only strong entity reference lives here: the body is not in the world yet,
@@ -283,22 +294,38 @@ impl crate::pumpkin::plugin::core_slime::HostCoreBodyWithStore<PluginHostState>
         // blocking worker cannot re-enter the guest. Reentrant admission callbacks from
         // the tick still run through the store executor while this future awaits, which
         // is why the spawn runs off the store thread.
+        //
+        // The chunk guard makes checking and spawning one step. A publication that
+        // starts after the guest's loaded probe but after the chunk stopped being
+        // retained is refused rather than leaving a live body in an unloading chunk.
         let spawn_core = Arc::clone(&core);
         let finalize = Arc::clone(&lifecycle);
         let spawned = plugin
             .store
             .pump_blocking(&mut host, move || {
                 let released = lock(&finalize).released;
-                if !released {
-                    spawn_core.spawn_core();
+                if released {
+                    finalize_publication(&finalize, true);
+                    return SpawnOutcome::Released;
                 }
-                finalize_publication(&finalize, false);
+                let world = spawn_core.get_entity().world.load_full();
+                let chunk_pos = spawn_core.get_entity().chunk_pos.load();
+                let published = world
+                    .level
+                    .with_loaded_retained_chunk(&chunk_pos, || spawn_core.spawn_core())
+                    .is_some();
+                finalize_publication(&finalize, !published);
+                if published {
+                    SpawnOutcome::Published
+                } else {
+                    SpawnOutcome::Unavailable
+                }
             })
             .await;
         drop(core);
 
         match spawned {
-            Ok(()) => {
+            Ok(SpawnOutcome::Published) => {
                 let life = lock(&lifecycle);
                 if matches!(&life.phase, Phase::Published { .. }) {
                     Ok(Ok(()))
@@ -306,6 +333,13 @@ impl crate::pumpkin::plugin::core_slime::HostCoreBodyWithStore<PluginHostState>
                     Ok(Err("core body was released during publication".to_string()))
                 }
             }
+            Ok(SpawnOutcome::Released) => {
+                Ok(Err("core body was released during publication".to_string()))
+            }
+            Ok(SpawnOutcome::Unavailable) => Ok(Err(
+                "core body chunk is not loaded or is unloading; retry when it is loaded"
+                    .to_string(),
+            )),
             Err(error) => {
                 finalize_publication(&lifecycle, true);
                 Ok(Err(error.to_string()))

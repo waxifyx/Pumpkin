@@ -6130,15 +6130,25 @@ impl World {
             return;
         }
         let mut entities_to_remove = Vec::new();
+        let mut core_candidates = Vec::new();
 
         self.entities.rcu(|current_entities| {
             entities_to_remove.clear();
+            core_candidates.clear();
             let mut new_entities = (**current_entities).clone();
             new_entities.retain(|entity| {
                 let pos = saved_chunk_pos(entity.as_ref());
                 if chunks_set.contains(&pos) {
-                    entities_to_remove.push(entity.clone());
-                    false
+                    if is_core_slime(entity.as_ref()) {
+                        // Keep cores until the guarded removal below. A core published
+                        // after the candidate snapshot is not in this list, so that
+                        // removal cannot catch it.
+                        core_candidates.push(entity.clone());
+                        true
+                    } else {
+                        entities_to_remove.push(entity.clone());
+                        false
+                    }
                 } else {
                     true
                 }
@@ -6148,6 +6158,41 @@ impl World {
 
         self.save_entities_by_chunk(&entities_to_remove, chunks_set.iter().copied(), true)
             .await;
+
+        // Remove cores inside the same retention serialization as publication. The
+        // watcher entry guard holds the shard even when the key is absent, so retention
+        // cannot return between the decision and the exact-body removal. Tracker cleanup
+        // runs after the guard, keyed by this body's id, which is never reused.
+        for core in core_candidates {
+            let pos = saved_chunk_pos(core.as_ref());
+            let removed = self.level.with_chunk_retention(&pos, |retained| {
+                if retained {
+                    return false;
+                }
+                self.entities.rcu(|current_entities| {
+                    let mut new_entities = (**current_entities).clone();
+                    new_entities.retain(|entity| !Arc::ptr_eq(entity, &core));
+                    new_entities
+                });
+                let base = core.get_entity();
+                if base
+                    .removal_reason
+                    .compare_exchange(None, Some(RemovalReason::UnloadedToChunk))
+                    .is_ok()
+                {
+                    base.removed.store(true, Ordering::Release);
+                }
+                true
+            });
+            if !removed {
+                continue;
+            }
+            self.entity_tracker.remove_entity(core.as_ref(), self);
+            self.spawn_state.load().remove_entity(self, core.as_ref());
+            if let Some(mob) = core.get_mob() {
+                mob.get_mob_entity().finish_removal(mob);
+            }
+        }
 
         for entity in entities_to_remove {
             let base = entity.get_entity();
