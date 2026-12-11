@@ -356,7 +356,7 @@ fn can_be_replaced_by_fluid(block: &Block, state: &BlockState) -> bool {
 fn allow_player_bucket_empty(
     world: &Arc<World>,
     player: Option<&Player>,
-    pos: BlockPos,
+    block_pos: BlockPos,
     item: &Item,
 ) -> bool {
     let Some(player) = player else {
@@ -371,7 +371,7 @@ fn allow_player_bucket_empty(
     let mut event = crate::plugin::api::events::player::player_bucket::PlayerBucketEmptyEvent::new(
         world.clone(),
         player_arc,
-        pos,
+        block_pos,
         item.registry_key.to_string(),
     );
     event = server.plugin_manager.fire_blocking(&server, event);
@@ -395,7 +395,7 @@ fn try_place_powder_snow(
     if !target_state.is_air() && !target_state.is_liquid() && !target_state.replaceable() {
         return None;
     }
-    if !allow_player_bucket_empty(world, player, pos, item) {
+    if !allow_player_bucket_empty(world, player, target_pos, item) {
         return None;
     }
     let target_state = world.get_block_state(&target_pos);
@@ -403,8 +403,13 @@ fn try_place_powder_snow(
         return None;
     }
     let _permit = world.acquire_break_permit(&target_pos)?;
-    if !target_state.is_air() && !target_state.is_liquid() {
-        world.break_block(&target_pos, None, BlockFlags::NOTIFY_ALL);
+    if !target_state.is_air()
+        && !target_state.is_liquid()
+        && world
+            .break_block(&target_pos, None, BlockFlags::NOTIFY_ALL)
+            .is_none()
+    {
+        return None;
     }
     world.set_block_state(
         &target_pos,
@@ -429,10 +434,11 @@ fn try_place_liquid(
     player: Option<&Player>,
 ) -> Option<BlockPos> {
     if item.id == Item::SULFUR_CUBE_BUCKET.id {
-        if !allow_player_bucket_empty(world, player, pos, item) {
+        let place_pos = pos.offset(direction.to_offset());
+        if !allow_player_bucket_empty(world, player, place_pos, item) {
             return None;
         }
-        return Some(pos.offset(direction.to_offset()));
+        return Some(place_pos);
     }
     if item.id == Item::POWDER_SNOW_BUCKET.id {
         return try_place_powder_snow(world, item, pos, direction, player);
@@ -461,7 +467,7 @@ fn try_place_liquid(
         return None;
     }
 
-    if !allow_player_bucket_empty(world, player, pos, item) {
+    if !allow_player_bucket_empty(world, player, place_pos, item) {
         return None;
     }
 
@@ -526,8 +532,13 @@ fn try_place_liquid(
     }
 
     let _permit = world.acquire_break_permit(&place_pos)?;
-    if !target_state.is_air() && !target_state.is_liquid() {
-        world.break_block(&place_pos, None, BlockFlags::NOTIFY_ALL);
+    if !target_state.is_air()
+        && !target_state.is_liquid()
+        && world
+            .break_block(&place_pos, None, BlockFlags::NOTIFY_ALL)
+            .is_none()
+    {
+        return None;
     }
     world.set_block_state(
         &place_pos,
