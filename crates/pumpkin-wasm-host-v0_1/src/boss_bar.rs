@@ -290,10 +290,11 @@ impl boss_bar::HostBossBar for PluginHostState {
     }
 
     async fn remove_all(&mut self, res: Resource<BossBar>) -> wasmtime::Result<()> {
-        let pbb = self.get(&res)?.lock().await;
+        let mut pbb = self.get(&res)?.lock().await;
+        let players = std::mem::take(&mut pbb.players);
         if let Some(server) = pbb.server.upgrade() {
-            for uuid in &pbb.players {
-                if let Some(player) = server.get_player_by_uuid(*uuid) {
+            for uuid in players {
+                if let Some(player) = server.get_player_by_uuid(uuid) {
                     player.remove_bossbar(pbb.bossbar.uuid);
                 }
             }
