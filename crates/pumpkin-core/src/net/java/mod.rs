@@ -182,18 +182,16 @@ fn encode_chunk_payload(
         return Ok(Bytes::from(buf));
     };
 
-    // Shared plain bytes, obfuscated into a private copy.
+    // Shared finished payload, already obfuscated.
     let base = crate::net::chunk_sender::ChunkSender::cache_base_payload(
         &world.anti_xray_base_cache,
         Vector2::new(chunk.x, chunk.z),
         chunk,
         anti_xray,
+        &world.level,
     )
     .ok_or_else(|| "Failed to cache chunk data".to_string())?;
-    let mut buf = base.payload.to_vec();
-    let (_, payload) = buf.split_at_mut(crate::net::chunk_sender::EncodedChunk::ID_LEN);
-    anti_xray.obfuscate(payload, chunk, &base.info, &world.level);
-    Ok(Bytes::from(buf))
+    Ok(base.payload.clone())
 }
 
 impl JavaClient {

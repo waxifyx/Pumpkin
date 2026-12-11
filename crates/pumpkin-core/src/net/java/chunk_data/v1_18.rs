@@ -4,11 +4,12 @@ use pumpkin_protocol::codec::bit_set::BitSet;
 use pumpkin_protocol::codec::var_int::VarInt;
 use pumpkin_protocol::ser::NetworkWriteExt;
 use pumpkin_protocol::ser::WritingError;
-use pumpkin_util::math::position::get_local_cord;
+use pumpkin_util::math::position::{BlockPos, get_local_cord};
 use pumpkin_util::version::JavaMinecraftVersion;
 use pumpkin_world::chunk::ChunkData;
 use pumpkin_world::chunk::format::LightContainer;
 use pumpkin_world::chunk::palette::NetworkPalette;
+use pumpkin_world::level::Level;
 use std::io::Write;
 
 /// Serializes chunk data for Minecraft 1.18+ through 26.2+.
@@ -17,18 +18,19 @@ pub fn write_chunk_data(
     write: impl Write,
     version: &JavaMinecraftVersion,
 ) -> Result<(), WritingError> {
-    write_chunk_data_inner(chunk, write, *version, None).map(|_| ())
+    write_chunk_data_inner(chunk, write, *version, None)
 }
 
-/// Serializes chunk data with the anti-xray preset states in every obfuscated section's palette,
-/// so a later in-place obfuscation pass can reference them without resizing the palette.
-pub fn write_chunk_data_with_presets(
+/// Serializes chunk data with anti-xray applied: hidden blocks are replaced and the block entity
+/// records for those positions are withheld, so a hidden chest cannot be located from the packet.
+pub fn write_chunk_data_anti_xray(
     chunk: &ChunkData,
     write: impl Write,
     version: &JavaMinecraftVersion,
     anti_xray: &AntiXray,
-) -> Result<ChunkPacketInfo, WritingError> {
-    write_chunk_data_inner(chunk, write, *version, Some(anti_xray))
+    level: &Level,
+) -> Result<(), WritingError> {
+    write_chunk_data_inner(chunk, write, *version, Some((anti_xray, level)))
 }
 
 #[expect(clippy::too_many_lines)]
@@ -36,8 +38,8 @@ fn write_chunk_data_inner(
     chunk: &ChunkData,
     mut write: impl Write,
     version: JavaMinecraftVersion,
-    anti_xray: Option<&AntiXray>,
-) -> Result<ChunkPacketInfo, WritingError> {
+    anti_xray: Option<(&AntiXray, &Level)>,
+) -> Result<(), WritingError> {
     write.write_i32_be(chunk.x)?;
     write.write_i32_be(chunk.z)?;
 
@@ -91,10 +93,7 @@ fn write_chunk_data_inner(
     drop(heightmaps);
 
     let mut packet_info = ChunkPacketInfo::new(chunk.section.count);
-    let mut write = CountingWriter {
-        inner: write,
-        count: 0,
-    };
+    let mut hidden_positions = Vec::new();
     {
         let mut blocks_and_biomes_buf = Vec::new();
         let block_sections = chunk
@@ -123,7 +122,7 @@ fn write_chunk_data_inner(
 
             let section_y = (chunk.section.min_y >> 4) + section_index as i32;
             let presets = anti_xray
-                .and_then(|anti_xray| anti_xray.get_preset_block_states(section_y))
+                .and_then(|(anti_xray, _)| anti_xray.get_preset_block_states(section_y))
                 .unwrap_or_default();
             let modify = !presets.is_empty();
 
@@ -230,6 +229,10 @@ fn write_chunk_data_inner(
         drop(block_sections);
         drop(biome_sections);
 
+        if let Some((anti_xray, level)) = anti_xray {
+            hidden_positions =
+                anti_xray.obfuscate(&mut blocks_and_biomes_buf, chunk, &packet_info, level);
+        }
         if version == JavaMinecraftVersion::V_1_21_5 && zero_bytes_count > 0 {
             blocks_and_biomes_buf.resize(blocks_and_biomes_buf.len() + zero_bytes_count, 0);
         }
@@ -240,7 +243,6 @@ fn write_chunk_data_inner(
                 blocks_and_biomes_buf.len()
             ))
         })?)?;
-        packet_info.sections_offset = write.count;
         write.write_slice(&blocks_and_biomes_buf)?;
     };
 
@@ -248,8 +250,14 @@ fn write_chunk_data_inner(
         .pending_block_entities
         .lock()
         .map_err(|_| WritingError::Message("block_entities lock poisoned".into()))?;
-    write.write_var_int(&VarInt(block_entities.len() as i32))?;
-    for (pos, nbt) in block_entities.iter() {
+    // A hidden block's record would reveal the position the state was replaced to hide.
+    let hidden: std::collections::HashSet<BlockPos> = hidden_positions.into_iter().collect();
+    let records: Vec<_> = block_entities
+        .iter()
+        .filter(|(pos, _)| !hidden.contains(pos))
+        .collect();
+    write.write_var_int(&VarInt(records.len() as i32))?;
+    for (pos, nbt) in records {
         let local_xz = ((get_local_cord(pos.0.x) & 0xF) << 4) | (get_local_cord(pos.0.z) & 0xF);
 
         write.write_u8(local_xz as u8)?;
@@ -352,25 +360,7 @@ fn write_chunk_data_inner(
         }
     }
 
-    Ok(packet_info)
-}
-
-/// Counts bytes written so section offsets can be rebased onto the packet payload.
-struct CountingWriter<W> {
-    inner: W,
-    count: usize,
-}
-
-impl<W: Write> Write for CountingWriter<W> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let written = self.inner.write(buf)?;
-        self.count += written;
-        Ok(written)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.inner.flush()
-    }
+    Ok(())
 }
 
 /// One horizontal boundary layer of a section, used for edge visibility.

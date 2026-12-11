@@ -34,6 +34,7 @@ const CANCELLED_RETRY_TICKS: u64 = 20;
 pub fn encode_base_payload(
     chunk: &Arc<ChunkData>,
     anti_xray: &AntiXray,
+    level: &Level,
 ) -> Option<BaseEncodedChunk> {
     // Read before serializing: a write that lands during serialization makes the recorded
     // version older than the chunk, so the entry is discarded next lookup instead of reused.
@@ -42,13 +43,12 @@ pub fn encode_base_payload(
     chunk_buf
         .write_var_int(&VarInt(CChunkData::to_id(CURRENT_MC_VERSION)))
         .ok()?;
-    let info = CChunkData(chunk)
-        .write_packet_data_with_presets(&mut chunk_buf, &CURRENT_MC_VERSION, anti_xray)
+    CChunkData(chunk)
+        .write_packet_data_anti_xray(&mut chunk_buf, &CURRENT_MC_VERSION, anti_xray, level)
         .ok()?;
 
     Some(BaseEncodedChunk {
         payload: Bytes::from(chunk_buf),
-        info,
         chunk_ref: Arc::downgrade(chunk),
         version,
     })
@@ -120,9 +120,6 @@ pub struct EncodedChunk {
 }
 
 impl EncodedChunk {
-    /// Length of the packet id varint that opens every encoded chunk payload.
-    pub const ID_LEN: usize = 1;
-
     #[must_use]
     pub fn is_fresh_for(&self, candidate: &PreparedChunk) -> bool {
         let Some(held) = self.chunk_ref.upgrade() else {
@@ -139,8 +136,6 @@ impl EncodedChunk {
 /// invalidates the entry without taking the chunk's locks.
 pub struct BaseEncodedChunk {
     pub payload: Bytes,
-    /// Section layout recorded while serializing, reused by the obfuscation pass.
-    pub info: crate::antixray::ChunkPacketInfo,
     chunk_ref: Weak<ChunkData>,
     version: u64,
 }
@@ -614,8 +609,8 @@ impl ChunkSender {
 
     /// Encodes chunks for one player with anti-xray applied.
     ///
-    /// The unobfuscated payload is shared through `base_cache`; obfuscation copies it before
-    /// rewriting, so the shared bytes are never mutated.
+    /// The finished payload is shared through `base_cache`; every viewer of the same chunk gets
+    /// the same bytes, which is what Paper's per-packet randomization buys in practice.
     pub fn encode_batch_anti_xray(
         batch: &PreparedBatch,
         base_cache: &dashmap::DashMap<Vector2<i32>, Arc<BaseEncodedChunk>>,
@@ -628,15 +623,12 @@ impl ChunkSender {
             .filter_map(|candidate| {
                 let pos = candidate.position;
                 let chunk = &candidate.chunk;
-                let base = Self::cache_base_payload(base_cache, pos, chunk, anti_xray)?;
-
-                let mut obfuscated = base.payload.to_vec();
-                let (_, payload) = obfuscated.split_at_mut(EncodedChunk::ID_LEN);
-                anti_xray.obfuscate(payload, chunk, &base.info, level);
+                // The cached payload is already obfuscated and filtered.
+                let base = Self::cache_base_payload(base_cache, pos, chunk, anti_xray, level)?;
 
                 Some(EncodedChunk {
                     position: pos,
-                    payload: Bytes::from(obfuscated),
+                    payload: base.payload.clone(),
                     chunk_ref: Arc::downgrade(chunk),
                 })
             })
@@ -649,6 +641,7 @@ impl ChunkSender {
         pos: Vector2<i32>,
         chunk: &Arc<ChunkData>,
         anti_xray: &AntiXray,
+        level: &Level,
     ) -> Option<Arc<BaseEncodedChunk>> {
         if let Some(cached) = cache.get(&pos)
             && cached.is_fresh_for(chunk)
@@ -656,7 +649,7 @@ impl ChunkSender {
             return Some(Arc::clone(cached.value()));
         }
 
-        let base = Arc::new(encode_base_payload(chunk, anti_xray)?);
+        let base = Arc::new(encode_base_payload(chunk, anti_xray, level)?);
         cache.insert(pos, Arc::clone(&base));
         Some(base)
     }

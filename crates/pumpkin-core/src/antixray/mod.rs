@@ -37,8 +37,6 @@ pub(super) enum EngineMode {
 
 /// Per-section data collected while a chunk packet is serialized.
 pub struct ChunkPacketInfo {
-    /// Where the sections buffer starts inside the packet payload.
-    pub sections_offset: usize,
     pub sections: Vec<Option<SectionPacketInfo>>,
 }
 
@@ -46,7 +44,6 @@ impl ChunkPacketInfo {
     #[must_use]
     pub fn new(section_count: usize) -> Self {
         Self {
-            sections_offset: 0,
             sections: (0..section_count).map(|_| None).collect(),
         }
     }
@@ -301,7 +298,8 @@ impl AntiXray {
         }
     }
 
-    /// Rewrites the packed block data of one serialized chunk packet.
+    /// Rewrites hidden blocks in one section buffer and returns the positions it replaced, so
+    /// their block entity records can be withheld from the same packet.
     #[expect(clippy::too_many_lines)]
     pub fn obfuscate(
         &self,
@@ -309,16 +307,17 @@ impl AntiXray {
         chunk: &ChunkData,
         info: &ChunkPacketInfo,
         level: &Level,
-    ) {
+    ) -> Vec<BlockPos> {
         let min_section_y = chunk.section.min_y >> 4;
         let max_section_index = min(
             (self.max_block_height >> 4) - min_section_y,
             chunk.section.count as i32,
         ) - 1;
         if max_section_index < 0 {
-            return;
+            return Vec::new();
         }
 
+        let mut hidden = Vec::new();
         let mut storage = BitStorage::new(buffer);
         let mut sweeper = LayerSweeper::new();
 
@@ -364,7 +363,11 @@ impl AntiXray {
             let mut random = LayerRandom::new(self.engine_mode, preset_bits.len() as u32);
             let planes = NeighborPlanes::load(level, chunk.x, chunk.z, section_index);
 
-            let packed_data_offset = info.sections_offset + section_info.packed_data_offset;
+            let packed_data_offset = section_info.packed_data_offset;
+            let origin_x = chunk.x * 16;
+            let origin_z = chunk.z * 16;
+            let layer_y = chunk.section.min_y + section_index as i32 * 16;
+            storage.start_layer();
             storage.set_writer_index(packed_data_offset);
             let previous_processed = section_index > 0
                 && info.sections[section_index - 1]
@@ -401,6 +404,7 @@ impl AntiXray {
             for y in 0..15 {
                 sweeper.rotate();
                 random.next_layer();
+                storage.start_layer();
                 sweeper.obfuscate_layer(
                     y,
                     &mut storage,
@@ -411,6 +415,13 @@ impl AntiXray {
                     &self.solid_global,
                     &self.obfuscate_global,
                     &mut random,
+                );
+                record_positions(
+                    &mut hidden,
+                    storage.take_written(),
+                    origin_x,
+                    layer_y + y,
+                    origin_z,
                 );
             }
 
@@ -432,6 +443,7 @@ impl AntiXray {
                     storage.set_reader_bits(0);
                     sweeper.force_solid_zero = true;
                     random.next_layer();
+                    storage.start_layer();
                     sweeper.obfuscate_layer(
                         15,
                         &mut storage,
@@ -444,10 +456,17 @@ impl AntiXray {
                         &mut random,
                     );
                     sweeper.force_solid_zero = false;
+                    record_positions(
+                        &mut hidden,
+                        storage.take_written(),
+                        origin_x,
+                        layer_y + 15,
+                        origin_z,
+                    );
                 }
             } else if let Some(next_section) = next_section {
                 storage.set_reader_bits(u32::from(next_section.bits_per_entry));
-                storage.set_reader_index(info.sections_offset + next_section.packed_data_offset);
+                storage.set_reader_index(next_section.packed_data_offset);
                 let (next_solid, next_obfuscate) = next_section.palette.as_ref().map_or_else(
                     || (Vec::new(), Vec::new()),
                     |palette| {
@@ -465,6 +484,7 @@ impl AntiXray {
                 );
                 sweeper.rotate();
                 random.next_layer();
+                storage.start_layer();
                 sweeper.obfuscate_layer(
                     15,
                     &mut storage,
@@ -476,13 +496,38 @@ impl AntiXray {
                     &self.obfuscate_global,
                     &mut random,
                 );
+                record_positions(
+                    &mut hidden,
+                    storage.take_written(),
+                    origin_x,
+                    layer_y + 15,
+                    origin_z,
+                );
             }
 
             storage.flush();
         }
+
+        hidden
     }
 }
 
+/// Maps replaced layer entries (`z * 16 + x`) to world positions.
+fn record_positions(
+    hidden: &mut Vec<BlockPos>,
+    written: Vec<usize>,
+    origin_x: i32,
+    y: i32,
+    origin_z: i32,
+) {
+    hidden.extend(written.into_iter().map(|index| {
+        BlockPos::new(
+            origin_x + (index % SECTION_SIZE) as i32,
+            y,
+            origin_z + (index / SECTION_SIZE) as i32,
+        )
+    }));
+}
 fn resolve_blocks(names: &[String]) -> Vec<&'static Block> {
     names
         .iter()
@@ -510,18 +555,50 @@ mod tests {
     use pumpkin_config::antixray::AntiXrayConfig;
     use pumpkin_data::Block;
     use pumpkin_data::packet::CURRENT_MC_VERSION;
+    use pumpkin_nbt::compound::NbtCompound;
+    use pumpkin_nbt::tag::NbtTag;
     use pumpkin_protocol::ClientPacket;
+    use pumpkin_util::math::position::BlockPos;
     use pumpkin_world::chunk::ChunkData;
 
     use super::AntiXray;
     use crate::net::java::chunk_data::CChunkData;
 
-    #[tokio::test]
-    async fn obfuscation_keeps_the_packet_header_intact() {
-        let dir = tempfile::tempdir().unwrap();
-        let world = crate::entity::ai::test_support::world(&dir);
+    fn read_var_int(bytes: &[u8], at: &mut usize) -> usize {
+        let mut value = 0usize;
+        let mut shift = 0;
+        loop {
+            let byte = bytes[*at];
+            *at += 1;
+            value |= ((byte & 0x7f) as usize) << shift;
+            if byte & 0x80 == 0 {
+                return value;
+            }
+            shift += 7;
+        }
+    }
+
+    /// End of the coordinates and heightmaps, where the sections length starts.
+    fn header_end(payload: &[u8]) -> usize {
+        let mut at = 8;
+        let maps = read_var_int(payload, &mut at);
+        for _ in 0..maps {
+            read_var_int(payload, &mut at);
+            let longs = read_var_int(payload, &mut at);
+            at += longs * 8;
+        }
+        at
+    }
+
+    fn block_entity_count(payload: &[u8]) -> usize {
+        let mut at = header_end(payload);
+        let sections = read_var_int(payload, &mut at);
+        at += sections;
+        read_var_int(payload, &mut at)
+    }
+
+    fn chunk_with_hidden_blocks() -> Arc<ChunkData> {
         let chunk = Arc::new(ChunkData::empty(0, 0));
-        // A stone shell with one ore inside, so engine 1 has something to hide.
         for y in -60..-57 {
             for x in 0..16 {
                 for z in 0..16 {
@@ -537,6 +614,22 @@ mod tests {
         }
         let _ =
             chunk.set_block_absolute_y_if(8, -59, 8, Block::DIAMOND_ORE.default_state.id, |_| true);
+        let _ = chunk.set_block_absolute_y_if(9, -59, 9, Block::CHEST.default_state.id, |_| true);
+        let mut nbt = NbtCompound::new();
+        nbt.put("id", NbtTag::String("minecraft:chest".into()));
+        chunk
+            .pending_block_entities
+            .lock()
+            .unwrap()
+            .insert(BlockPos::new(9, -59, 9), nbt);
+        chunk
+    }
+
+    #[tokio::test]
+    async fn obfuscation_keeps_the_header_and_hides_block_entities() {
+        let dir = tempfile::tempdir().unwrap();
+        let world = crate::entity::ai::test_support::world(&dir);
+        let chunk = chunk_with_hidden_blocks();
 
         let config = AntiXrayConfig {
             enabled: true,
@@ -551,24 +644,27 @@ mod tests {
             .unwrap();
 
         let mut obfuscated = Vec::new();
-        let info = CChunkData(&chunk)
-            .write_packet_data_with_presets(&mut obfuscated, &CURRENT_MC_VERSION, &anti_xray)
+        CChunkData(&chunk)
+            .write_packet_data_anti_xray(
+                &mut obfuscated,
+                &CURRENT_MC_VERSION,
+                &anti_xray,
+                &world.level,
+            )
             .unwrap();
-        let sections_offset = info.sections_offset;
-        assert_eq!(&plain[..sections_offset], &obfuscated[..sections_offset]);
 
-        let before = obfuscated[sections_offset..].to_vec();
-        anti_xray.obfuscate(&mut obfuscated, &chunk, &info, &world.level);
-
-        assert_eq!(
-            &plain[..sections_offset],
-            &obfuscated[..sections_offset],
-            "heightmaps and coordinates must not be rewritten"
-        );
+        let end = header_end(&plain);
+        assert_eq!(&plain[..end], &obfuscated[..end]);
         assert_ne!(
-            before,
-            obfuscated[sections_offset..].to_vec(),
-            "the buried ore should have been replaced"
+            &plain[end..],
+            &obfuscated[end..],
+            "the buried blocks should have been replaced"
+        );
+        assert_eq!(block_entity_count(&plain), 1);
+        assert_eq!(
+            block_entity_count(&obfuscated),
+            0,
+            "the hidden chest's record must not reveal its position"
         );
     }
 }

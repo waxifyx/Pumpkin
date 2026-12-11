@@ -31,14 +31,15 @@ impl<'a> CChunkData<'a> {
         Self(chunk)
     }
 
-    /// Serializes the chunk with the anti-xray preset states already in its palettes.
-    pub fn write_packet_data_with_presets(
+    /// Serializes the chunk with hidden blocks and their block entity records removed.
+    pub fn write_packet_data_anti_xray(
         &self,
         write: impl Write,
         version: &JavaMinecraftVersion,
         anti_xray: &crate::antixray::AntiXray,
-    ) -> Result<crate::antixray::ChunkPacketInfo, WritingError> {
-        v1_18::write_chunk_data_with_presets(self.0, write, version, anti_xray)
+        level: &pumpkin_world::level::Level,
+    ) -> Result<(), WritingError> {
+        v1_18::write_chunk_data_anti_xray(self.0, write, version, anti_xray, level)
     }
 }
 
