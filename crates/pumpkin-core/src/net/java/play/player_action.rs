@@ -31,9 +31,6 @@ impl JavaClient {
                     let position = player_action.position;
                     let entity = &player.get_entity();
                     let world = entity.world.load_full();
-                    if let Some(anti_xray) = &world.anti_xray {
-                        anti_xray.on_player_left_click_block(&world, position);
-                    }
                     let (block, state) = world.get_block_and_state(&position);
 
                     if let Some(server_arc) = world.server.upgrade() {
@@ -72,6 +69,11 @@ impl JavaClient {
                         self.sync_block_state_to_client(&world, position);
                         self.update_sequence(player_action.sequence.0);
                         return;
+                    }
+
+                    // Only an allowed dig may reveal the blocks around it.
+                    if let Some(anti_xray) = &world.anti_xray {
+                        anti_xray.on_player_left_click_block(&world, position);
                     }
 
                     // TODO: do validation

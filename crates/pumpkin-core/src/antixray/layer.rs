@@ -297,6 +297,8 @@ impl NeighborPlanes {
         Self { planes }
     }
 
+    /// An unloaded or racing neighbour counts as transparent, matching Paper: it treats a
+    /// missing section and a palette race the same way.
     pub(super) fn is_transparent(
         &self,
         direction: usize,

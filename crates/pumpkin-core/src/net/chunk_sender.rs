@@ -35,6 +35,7 @@ pub fn encode_base_payload(
     chunk: &Arc<ChunkData>,
     anti_xray: &AntiXray,
     level: &Level,
+    neighbors: [Option<u64>; 4],
 ) -> Option<BaseEncodedChunk> {
     // Read before serializing: a write that lands during serialization makes the recorded
     // version older than the chunk, so the entry is discarded next lookup instead of reused.
@@ -51,6 +52,7 @@ pub fn encode_base_payload(
         payload: Bytes::from(chunk_buf),
         chunk_ref: Arc::downgrade(chunk),
         version,
+        neighbors,
     })
 }
 
@@ -138,16 +140,36 @@ pub struct BaseEncodedChunk {
     pub payload: Bytes,
     chunk_ref: Weak<ChunkData>,
     version: u64,
+    /// Versions of the four horizontal neighbours when the payload was built. Their blocks
+    /// decide this chunk's edge visibility, so a neighbour change invalidates the payload too.
+    neighbors: [Option<u64>; 4],
 }
 
 impl BaseEncodedChunk {
     #[must_use]
-    pub fn is_fresh_for(&self, chunk: &Arc<ChunkData>) -> bool {
+    pub fn is_fresh_for(&self, chunk: &Arc<ChunkData>, neighbors: &[Option<u64>; 4]) -> bool {
         self.chunk_ref
             .upgrade()
             .is_some_and(|held| Arc::ptr_eq(&held, chunk))
             && self.version == chunk.version.load(std::sync::atomic::Ordering::Relaxed)
+            && self.neighbors == *neighbors
     }
+}
+
+/// Block-write counters of the four horizontal neighbours, `None` while unloaded.
+fn neighbor_versions(level: &Level, pos: Vector2<i32>) -> [Option<u64>; 4] {
+    [
+        Vector2::new(pos.x - 1, pos.y),
+        Vector2::new(pos.x + 1, pos.y),
+        Vector2::new(pos.x, pos.y - 1),
+        Vector2::new(pos.x, pos.y + 1),
+    ]
+    .map(|neighbor| {
+        level
+            .loaded_chunks
+            .get(&neighbor)
+            .map(|chunk| chunk.version.load(std::sync::atomic::Ordering::Relaxed))
+    })
 }
 
 /// A committed Bedrock dispatch whose packet is still being encoded.
@@ -643,13 +665,16 @@ impl ChunkSender {
         anti_xray: &AntiXray,
         level: &Level,
     ) -> Option<Arc<BaseEncodedChunk>> {
+        // Captured before encoding: a change that lands mid-encode leaves this value older
+        // than reality, which only causes an unnecessary re-encode next lookup.
+        let neighbors = neighbor_versions(level, pos);
         if let Some(cached) = cache.get(&pos)
-            && cached.is_fresh_for(chunk)
+            && cached.is_fresh_for(chunk, &neighbors)
         {
             return Some(Arc::clone(cached.value()));
         }
 
-        let base = Arc::new(encode_base_payload(chunk, anti_xray, level)?);
+        let base = Arc::new(encode_base_payload(chunk, anti_xray, level, neighbors)?);
         cache.insert(pos, Arc::clone(&base));
         Some(base)
     }
@@ -799,6 +824,50 @@ impl Default for ChunkSender {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn base_payload_is_rebuilt_when_a_neighbour_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let world = crate::entity::ai::test_support::world(&dir);
+        let position = Vector2::new(0, 0);
+        let chunk = ChunkData::empty_sync(0, 0);
+        let neighbour = ChunkData::empty_sync(1, 0);
+        world
+            .level
+            .loaded_chunks
+            .insert(Vector2::new(1, 0), neighbour.clone());
+
+        let config = pumpkin_config::antixray::AntiXrayConfig {
+            enabled: true,
+            ..pumpkin_config::antixray::AntiXrayConfig::default()
+        };
+        let anti_xray = AntiXray::new(&config, world.dimension.clone()).unwrap();
+        let cache = dashmap::DashMap::new();
+
+        let first =
+            ChunkSender::cache_base_payload(&cache, position, &chunk, &anti_xray, &world.level)
+                .unwrap();
+        let cached =
+            ChunkSender::cache_base_payload(&cache, position, &chunk, &anti_xray, &world.level)
+                .unwrap();
+        assert!(Arc::ptr_eq(&first, &cached));
+
+        let _ = neighbour.set_block_absolute_y_if(
+            0,
+            0,
+            0,
+            pumpkin_data::Block::STONE.default_state.id,
+            |_| true,
+        );
+
+        let rebuilt =
+            ChunkSender::cache_base_payload(&cache, position, &chunk, &anti_xray, &world.level)
+                .unwrap();
+        assert!(
+            !Arc::ptr_eq(&first, &rebuilt),
+            "a neighbour write changes edge visibility and must rebuild the payload"
+        );
+    }
 
     #[test]
     fn bedrock_batch_moves_pending_chunks_to_sent() {
