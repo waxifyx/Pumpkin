@@ -71,8 +71,13 @@ impl JavaClient {
                         return;
                     }
 
-                    // Only an allowed dig may reveal the blocks around it.
-                    if let Some(anti_xray) = &world.anti_xray {
+                    // Only a dig that may actually change the world reveals its surroundings,
+                    // so a protected block cannot be clicked to scan for ores.
+                    let protected = world.is_in_protected_region(&position)
+                        || world.is_in_spawn_protection(player, &position);
+                    if let Some(anti_xray) = &world.anti_xray
+                        && !protected
+                    {
                         anti_xray.on_player_left_click_block(&world, position);
                     }
 

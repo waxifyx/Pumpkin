@@ -35,7 +35,7 @@ pub fn encode_base_payload(
     chunk: &Arc<ChunkData>,
     anti_xray: &AntiXray,
     level: &Level,
-    neighbors: [Option<u64>; 4],
+    neighbors: [Option<(Weak<ChunkData>, u64)>; 4],
 ) -> Option<BaseEncodedChunk> {
     // Read before serializing: a write that lands during serialization makes the recorded
     // version older than the chunk, so the entry is discarded next lookup instead of reused.
@@ -140,24 +140,54 @@ pub struct BaseEncodedChunk {
     pub payload: Bytes,
     chunk_ref: Weak<ChunkData>,
     version: u64,
-    /// Versions of the four horizontal neighbours when the payload was built. Their blocks
-    /// decide this chunk's edge visibility, so a neighbour change invalidates the payload too.
-    neighbors: [Option<u64>; 4],
+    /// The four horizontal neighbours when the payload was built. Their blocks decide this
+    /// chunk's edge visibility, so a changed or reloaded neighbour invalidates the payload.
+    neighbors: [Option<(Weak<ChunkData>, u64)>; 4],
 }
 
 impl BaseEncodedChunk {
     #[must_use]
-    pub fn is_fresh_for(&self, chunk: &Arc<ChunkData>, neighbors: &[Option<u64>; 4]) -> bool {
+    pub fn is_fresh_for(
+        &self,
+        chunk: &Arc<ChunkData>,
+        neighbors: &[Option<(Weak<ChunkData>, u64)>; 4],
+    ) -> bool {
         self.chunk_ref
             .upgrade()
             .is_some_and(|held| Arc::ptr_eq(&held, chunk))
             && self.version == chunk.version.load(std::sync::atomic::Ordering::Relaxed)
-            && self.neighbors == *neighbors
+            && self
+                .neighbors
+                .iter()
+                .zip(neighbors)
+                .all(|(stored, current)| same_snapshot(stored.as_ref(), current.as_ref()))
     }
 }
 
-/// Block-write counters of the four horizontal neighbours, `None` while unloaded.
-fn neighbor_versions(level: &Level, pos: Vector2<i32>) -> [Option<u64>; 4] {
+/// Whether a neighbour is the same chunk instance at the same revision.
+///
+/// The identity matters because a reloaded chunk starts its counter again, so an equal
+/// revision alone does not prove the bytes are still correct.
+fn same_snapshot(
+    stored: Option<&(Weak<ChunkData>, u64)>,
+    current: Option<&(Weak<ChunkData>, u64)>,
+) -> bool {
+    let (Some((stored_chunk, stored_version)), Some((current_chunk, current_version))) =
+        (stored, current)
+    else {
+        return stored.is_none() && current.is_none();
+    };
+    if stored_version != current_version {
+        return false;
+    }
+    match (stored_chunk.upgrade(), current_chunk.upgrade()) {
+        (Some(stored), Some(current)) => Arc::ptr_eq(&stored, &current),
+        _ => false,
+    }
+}
+
+/// Identity and revision of the four horizontal neighbours, `None` while unloaded.
+fn neighbor_versions(level: &Level, pos: Vector2<i32>) -> [Option<(Weak<ChunkData>, u64)>; 4] {
     [
         Vector2::new(pos.x - 1, pos.y),
         Vector2::new(pos.x + 1, pos.y),
@@ -165,10 +195,12 @@ fn neighbor_versions(level: &Level, pos: Vector2<i32>) -> [Option<u64>; 4] {
         Vector2::new(pos.x, pos.y + 1),
     ]
     .map(|neighbor| {
-        level
-            .loaded_chunks
-            .get(&neighbor)
-            .map(|chunk| chunk.version.load(std::sync::atomic::Ordering::Relaxed))
+        level.loaded_chunks.get(&neighbor).map(|chunk| {
+            (
+                Arc::downgrade(chunk.value()),
+                chunk.version.load(std::sync::atomic::Ordering::Relaxed),
+            )
+        })
     })
 }
 
@@ -866,6 +898,43 @@ mod tests {
         assert!(
             !Arc::ptr_eq(&first, &rebuilt),
             "a neighbour write changes edge visibility and must rebuild the payload"
+        );
+    }
+
+    #[tokio::test]
+    async fn base_payload_is_rebuilt_when_a_neighbour_reloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let world = crate::entity::ai::test_support::world(&dir);
+        let position = Vector2::new(0, 0);
+        let chunk = ChunkData::empty_sync(0, 0);
+        world
+            .level
+            .loaded_chunks
+            .insert(Vector2::new(1, 0), ChunkData::empty_sync(1, 0));
+
+        let config = pumpkin_config::antixray::AntiXrayConfig {
+            enabled: true,
+            ..pumpkin_config::antixray::AntiXrayConfig::default()
+        };
+        let anti_xray = AntiXray::new(&config, world.dimension.clone()).unwrap();
+        let cache = dashmap::DashMap::new();
+
+        let first =
+            ChunkSender::cache_base_payload(&cache, position, &chunk, &anti_xray, &world.level)
+                .unwrap();
+
+        // A reloaded neighbour starts at revision 0 again, like the one before it.
+        world
+            .level
+            .loaded_chunks
+            .insert(Vector2::new(1, 0), ChunkData::empty_sync(1, 0));
+        let rebuilt =
+            ChunkSender::cache_base_payload(&cache, position, &chunk, &anti_xray, &world.level)
+                .unwrap();
+
+        assert!(
+            !Arc::ptr_eq(&first, &rebuilt),
+            "an equal revision on a different chunk instance must not count as fresh"
         );
     }
 
