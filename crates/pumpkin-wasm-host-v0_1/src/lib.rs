@@ -19,6 +19,7 @@ pub mod boss_bar;
 pub mod commands;
 pub mod common;
 pub mod context;
+pub mod damage_attribution;
 pub mod datapack;
 pub mod display;
 pub mod enchantment;

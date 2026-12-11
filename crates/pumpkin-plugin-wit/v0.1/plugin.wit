@@ -37,6 +37,8 @@ world plugin {
     import protected-regions;
     /// Provides read-only names for loaded blocks.
     import loaded-blocks;
+    /// Provides read-only player attribution for direct entity damage IDs.
+    import damage-attribution;
     /// Provides entity types and manipulation.
     import entity;
     /// Provides boss bar creation and management.
