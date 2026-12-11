@@ -37,6 +37,8 @@ pub(super) enum EngineMode {
 
 /// Per-section data collected while a chunk packet is serialized.
 pub struct ChunkPacketInfo {
+    /// Where the sections buffer starts inside the packet payload.
+    pub sections_offset: usize,
     pub sections: Vec<Option<SectionPacketInfo>>,
 }
 
@@ -44,6 +46,7 @@ impl ChunkPacketInfo {
     #[must_use]
     pub fn new(section_count: usize) -> Self {
         Self {
+            sections_offset: 0,
             sections: (0..section_count).map(|_| None).collect(),
         }
     }
@@ -159,13 +162,8 @@ impl AntiXray {
 
     /// Whether this player's chunk packets are obfuscated.
     #[must_use]
-    pub fn should_modify(&self, server: &Server, player: &Player) -> bool {
-        !self.use_permission
-            || !server.permission_manager.has_permission(
-                &player.gameprofile.id,
-                BYPASS_PERMISSION,
-                player.permission_lvl.load(),
-            )
+    pub fn should_modify(&self, server: &Server, player: &std::sync::Arc<Player>) -> bool {
+        !self.use_permission || !player.has_permission(server, BYPASS_PERMISSION)
     }
 
     /// Candidate preset states for a section, or `None` when the section is above the
@@ -366,14 +364,15 @@ impl AntiXray {
             let mut random = LayerRandom::new(self.engine_mode, preset_bits.len() as u32);
             let planes = NeighborPlanes::load(level, chunk.x, chunk.z, section_index);
 
-            storage.set_writer_index(section_info.packed_data_offset);
+            let packed_data_offset = info.sections_offset + section_info.packed_data_offset;
+            storage.set_writer_index(packed_data_offset);
             let previous_processed = section_index > 0
                 && info.sections[section_index - 1]
                     .as_ref()
                     .is_some_and(|section| section.bits_per_entry != 0);
             if !previous_processed {
                 storage.set_reader_bits(u32::from(section_info.bits_per_entry));
-                storage.set_reader_index(section_info.packed_data_offset);
+                storage.set_reader_index(packed_data_offset);
                 let skip_first_layer = section_index == 0;
                 for z in 0..SECTION_SIZE {
                     for x in 0..SECTION_SIZE {
@@ -448,7 +447,7 @@ impl AntiXray {
                 }
             } else if let Some(next_section) = next_section {
                 storage.set_reader_bits(u32::from(next_section.bits_per_entry));
-                storage.set_reader_index(next_section.packed_data_offset);
+                storage.set_reader_index(info.sections_offset + next_section.packed_data_offset);
                 let (next_solid, next_obfuscate) = next_section.palette.as_ref().map_or_else(
                     || (Vec::new(), Vec::new()),
                     |palette| {
@@ -501,5 +500,75 @@ fn mark_states(block: &Block, obfuscate: &mut [bool]) {
         if !state.is_air() {
             obfuscate[state.id.as_u16() as usize] = true;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use pumpkin_config::antixray::AntiXrayConfig;
+    use pumpkin_data::Block;
+    use pumpkin_data::packet::CURRENT_MC_VERSION;
+    use pumpkin_protocol::ClientPacket;
+    use pumpkin_world::chunk::ChunkData;
+
+    use super::AntiXray;
+    use crate::net::java::chunk_data::CChunkData;
+
+    #[tokio::test]
+    async fn obfuscation_keeps_the_packet_header_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let world = crate::entity::ai::test_support::world(&dir);
+        let chunk = Arc::new(ChunkData::empty(0, 0));
+        // A stone shell with one ore inside, so engine 1 has something to hide.
+        for y in -60..-57 {
+            for x in 0..16 {
+                for z in 0..16 {
+                    let _ = chunk.set_block_absolute_y_if(
+                        x,
+                        y,
+                        z,
+                        Block::STONE.default_state.id,
+                        |_| true,
+                    );
+                }
+            }
+        }
+        let _ =
+            chunk.set_block_absolute_y_if(8, -59, 8, Block::DIAMOND_ORE.default_state.id, |_| true);
+
+        let config = AntiXrayConfig {
+            enabled: true,
+            engine_mode: 1,
+            ..AntiXrayConfig::default()
+        };
+        let anti_xray = AntiXray::new(&config, world.dimension.clone()).unwrap();
+
+        let mut plain = Vec::new();
+        CChunkData(&chunk)
+            .write_packet_data(&mut plain, &CURRENT_MC_VERSION)
+            .unwrap();
+
+        let mut obfuscated = Vec::new();
+        let info = CChunkData(&chunk)
+            .write_packet_data_with_presets(&mut obfuscated, &CURRENT_MC_VERSION, &anti_xray)
+            .unwrap();
+        let sections_offset = info.sections_offset;
+        assert_eq!(&plain[..sections_offset], &obfuscated[..sections_offset]);
+
+        let before = obfuscated[sections_offset..].to_vec();
+        anti_xray.obfuscate(&mut obfuscated, &chunk, &info, &world.level);
+
+        assert_eq!(
+            &plain[..sections_offset],
+            &obfuscated[..sections_offset],
+            "heightmaps and coordinates must not be rewritten"
+        );
+        assert_ne!(
+            before,
+            obfuscated[sections_offset..].to_vec(),
+            "the buried ore should have been replaced"
+        );
     }
 }

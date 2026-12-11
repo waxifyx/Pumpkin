@@ -35,6 +35,9 @@ pub fn encode_base_payload(
     chunk: &Arc<ChunkData>,
     anti_xray: &AntiXray,
 ) -> Option<BaseEncodedChunk> {
+    // Read before serializing: a write that lands during serialization makes the recorded
+    // version older than the chunk, so the entry is discarded next lookup instead of reused.
+    let version = chunk.version.load(std::sync::atomic::Ordering::Relaxed);
     let mut chunk_buf = Vec::with_capacity(32 * 1024);
     chunk_buf
         .write_var_int(&VarInt(CChunkData::to_id(CURRENT_MC_VERSION)))
@@ -47,7 +50,7 @@ pub fn encode_base_payload(
         payload: Bytes::from(chunk_buf),
         info,
         chunk_ref: Arc::downgrade(chunk),
-        version: chunk.version.load(std::sync::atomic::Ordering::Relaxed),
+        version,
     })
 }
 

@@ -91,6 +91,10 @@ fn write_chunk_data_inner(
     drop(heightmaps);
 
     let mut packet_info = ChunkPacketInfo::new(chunk.section.count);
+    let mut write = CountingWriter {
+        inner: write,
+        count: 0,
+    };
     {
         let mut blocks_and_biomes_buf = Vec::new();
         let block_sections = chunk
@@ -236,6 +240,7 @@ fn write_chunk_data_inner(
                 blocks_and_biomes_buf.len()
             ))
         })?)?;
+        packet_info.sections_offset = write.count;
         write.write_slice(&blocks_and_biomes_buf)?;
     };
 
@@ -348,6 +353,24 @@ fn write_chunk_data_inner(
     }
 
     Ok(packet_info)
+}
+
+/// Counts bytes written so section offsets can be rebased onto the packet payload.
+struct CountingWriter<W> {
+    inner: W,
+    count: usize,
+}
+
+impl<W: Write> Write for CountingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let written = self.inner.write(buf)?;
+        self.count += written;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 /// One horizontal boundary layer of a section, used for edge visibility.

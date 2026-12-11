@@ -881,6 +881,7 @@ impl ChunkData {
         }
 
         if modified {
+            self.bump_version();
             self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
         }
 

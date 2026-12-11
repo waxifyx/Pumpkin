@@ -49,6 +49,10 @@ impl<'a> BitStorage<'a> {
     }
 
     pub(super) fn read(&mut self) -> u32 {
+        // A zero-bit storage is read for its boundary side effects only.
+        if self.reader_bits == 0 {
+            return 0;
+        }
         if self.reader_bit_index + self.reader_bits > 64 {
             self.reader_bit_index = 0;
             self.reader_long_index += 8;
