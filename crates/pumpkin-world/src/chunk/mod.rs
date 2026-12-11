@@ -152,6 +152,11 @@ pub struct ChunkData {
     pub status: ChunkStatus,
     pub blending_data: Option<crate::generation::blender::blending_data::BlendingData>,
     pub dirty: AtomicBool,
+    /// Incremented on every block write, so readers can tell a stale snapshot from a fresh one
+    /// without taking the section lock.
+    ///
+    /// It wraps after `u64::MAX` writes, which cannot collide while entries live one tick.
+    pub version: AtomicU64,
     pub inhabited_time: AtomicU64,
     pub custom_data: std::sync::Mutex<NbtCompound>,
     /// Root tags this server does not model, kept verbatim so a save does not
@@ -721,6 +726,7 @@ impl ChunkData {
             status: ChunkStatus::Full,
             blending_data: None,
             dirty: std::sync::atomic::AtomicBool::new(false),
+            version: std::sync::atomic::AtomicU64::new(0),
             inhabited_time: std::sync::atomic::AtomicU64::new(0),
             custom_data: std::sync::Mutex::new(NbtCompound::new()),
             preserved_tags: std::sync::Mutex::new(NbtCompound::new()),
@@ -770,10 +776,18 @@ impl ChunkData {
             condition,
         )?;
         if old != block_state_id {
+            self.bump_version();
             let state = BlockState::from_id(block_state_id);
             self.update_heightmap(relative_x, relative_y, relative_z, state);
         }
         Some(old)
+    }
+
+    /// Marks the serialized state stale. Relaxed is enough: readers only compare against the
+    /// entry they hold, and entries live one tick.
+    fn bump_version(&self) {
+        self.version
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Sets multiple blocks in the chunk at absolute Y coordinates in a single batch.
@@ -867,6 +881,7 @@ impl ChunkData {
         }
 
         if modified {
+            self.bump_version();
             self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
         }
 

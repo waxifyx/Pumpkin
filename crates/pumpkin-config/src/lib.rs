@@ -16,6 +16,8 @@ use std::path::PathBuf;
 use std::{fs, num::NonZero, path::Path};
 use tracing::{debug, warn};
 
+/// Anti-Xray configuration options.
+pub mod antixray;
 /// Fun and experimental configuration options.
 pub mod fun;
 /// Server logging configuration options.

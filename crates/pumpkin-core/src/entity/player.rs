@@ -3379,7 +3379,7 @@ impl Player {
 
     /// Inbound packets go first, for all players, so every tick sees this tick's moves.
     #[expect(clippy::too_many_lines)]
-    pub fn tick<'a>(&'a self, server: &'a Server) {
+    pub fn tick(self: &std::sync::Arc<Self>, server: &Server) {
         if let ClientPlatform::Bedrock(client) = self.client.as_ref() {
             client.tick_network_latency(self);
         }
@@ -3409,7 +3409,7 @@ impl Player {
                     .above_ground_tick_count
                     .fetch_add(1, Ordering::Relaxed)
                     + 1;
-                if ticks > Self::get_maximum_flying_ticks(self) {
+                if ticks > Self::get_maximum_flying_ticks(self.as_ref()) {
                     self.kick(
                         DisconnectReason::Kicked,
                         &TextComponent::translate(
@@ -3520,7 +3520,7 @@ impl Player {
             drop(current_screen_handler_guard);
             let is_invalid = current_screen_handler
                 .try_lock()
-                .is_ok_and(|screen_handler| !screen_handler.can_use(self));
+                .is_ok_and(|screen_handler| !screen_handler.can_use(self.as_ref()));
 
             if is_invalid {
                 if let Some(p) = self.world().get_player_by_uuid(self.gameprofile.id) {
@@ -3596,9 +3596,32 @@ impl Player {
                         }
                         _ => Vec::new(),
                     };
-                    let encoded = crate::net::ChunkSender::encode_batch_shared(
-                        &batch,
-                        &world.encoded_chunk_cache,
+                    let anti_xray = world
+                        .anti_xray
+                        .as_ref()
+                        .filter(|anti_xray| anti_xray.should_modify(server, self));
+                    // A superseded dispatch can leave a sent chunk in the batch. Skipping it
+                    // avoids re-encoding a packet the client already has.
+                    if let Ok(sender) = self.chunk_sender.lock() {
+                        batch
+                            .chunks
+                            .retain(|candidate| !sender.is_sent(candidate.position));
+                    }
+                    let encoded = anti_xray.map_or_else(
+                        || {
+                            crate::net::ChunkSender::encode_batch_shared(
+                                &batch,
+                                &world.encoded_chunk_cache,
+                            )
+                        },
+                        |anti_xray| {
+                            crate::net::ChunkSender::encode_batch_anti_xray(
+                                &batch,
+                                &world.anti_xray_base_cache,
+                                anti_xray,
+                                &world.level,
+                            )
+                        },
                     );
                     let current_epoch = self.chunk_send_epoch.load(Ordering::Relaxed);
                     let sent = self.chunk_sender.try_lock().map_or_else(
@@ -3716,7 +3739,7 @@ impl Player {
         }
         self.last_attacked_ticks.fetch_add(1, Ordering::Relaxed);
 
-        self.living_entity.tick(self, server);
+        self.living_entity.tick(self.as_ref(), server);
 
         self.breath_manager.tick(self);
 

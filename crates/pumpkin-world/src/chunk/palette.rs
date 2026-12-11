@@ -886,6 +886,100 @@ impl BlockPalette {
         }
     }
 
+    /// Like [`Self::convert_network`], but keeps `presets` in the palette so a
+    /// packet writer can reference them without resizing it mid-write.
+    #[must_use]
+    pub fn convert_network_with_presets(
+        &self,
+        presets: &[BlockStateId],
+    ) -> NetworkSerialization<u16> {
+        if presets.is_empty() {
+            return self.convert_network();
+        }
+        match self {
+            Self::Homogeneous(registry_id) => {
+                let mut palette = vec![*registry_id];
+                for &preset in presets {
+                    if !palette.contains(&preset) {
+                        palette.push(preset);
+                    }
+                }
+                if palette.len() == 1 {
+                    return self.convert_network();
+                }
+                if encompassing_bits(palette.len()) > BLOCK_NETWORK_MAX_MAP_BITS {
+                    let bits_per_entry = BLOCK_NETWORK_MAX_BITS;
+                    let values_per_i64 = 64 / bits_per_entry as usize;
+                    let mut packed_data = vec![0i64; Self::VOLUME.div_ceil(values_per_i64)];
+                    let value = u64::from(registry_id.as_u16());
+                    for index in 0..Self::VOLUME {
+                        packed_data[index / values_per_i64] |=
+                            (value << (bits_per_entry as usize * (index % values_per_i64))) as i64;
+                    }
+                    NetworkSerialization {
+                        bits_per_entry,
+                        palette: NetworkPalette::Direct,
+                        packed_data: packed_data.into_boxed_slice(),
+                    }
+                } else {
+                    let bits_per_entry =
+                        encompassing_bits(palette.len()).max(BLOCK_NETWORK_MIN_MAP_BITS);
+                    let values_per_i64 = 64 / bits_per_entry as usize;
+                    NetworkSerialization {
+                        bits_per_entry,
+                        palette: NetworkPalette::Indirect(
+                            palette.iter().map(|id| id.as_u16()).collect(),
+                        ),
+                        packed_data: vec![0i64; Self::VOLUME.div_ceil(values_per_i64)]
+                            .into_boxed_slice(),
+                    }
+                }
+            }
+            Self::Heterogeneous(data) => {
+                let mut palette = data.palette.clone();
+                for &preset in presets {
+                    if !palette.contains(&preset) {
+                        palette.push(preset);
+                    }
+                }
+                if palette.len() == data.palette.len() {
+                    return self.convert_network();
+                }
+                if encompassing_bits(palette.len()) > BLOCK_NETWORK_MAX_MAP_BITS {
+                    let bits_per_entry = BLOCK_NETWORK_MAX_BITS;
+                    let values_per_i64 = 64 / bits_per_entry as usize;
+                    let mut packed_data = vec![0i64; Self::VOLUME.div_ceil(values_per_i64)];
+                    for index in 0..Self::VOLUME {
+                        let y = index / (Self::SIZE * Self::SIZE);
+                        let z = (index / Self::SIZE) % Self::SIZE;
+                        let x = index % Self::SIZE;
+                        let value = u64::from(data.get(x, y, z).as_u16());
+                        packed_data[index / values_per_i64] |=
+                            (value << (bits_per_entry as usize * (index % values_per_i64))) as i64;
+                    }
+                    NetworkSerialization {
+                        bits_per_entry,
+                        palette: NetworkPalette::Direct,
+                        packed_data: packed_data.into_boxed_slice(),
+                    }
+                } else {
+                    let bits_per_entry =
+                        encompassing_bits(palette.len()).max(BLOCK_NETWORK_MIN_MAP_BITS);
+                    // Appending presets keeps every existing palette index, so the
+                    // stored data can still be packed against the original palette.
+                    let (_, packed_data) = self.to_palette_and_packed_data(bits_per_entry);
+                    NetworkSerialization {
+                        bits_per_entry,
+                        palette: NetworkPalette::Indirect(
+                            palette.iter().map(|id| id.as_u16()).collect(),
+                        ),
+                        packed_data,
+                    }
+                }
+            }
+        }
+    }
+
     #[must_use]
     pub fn convert_be_network(&self) -> BeNetworkSerialization<u32> {
         match self {

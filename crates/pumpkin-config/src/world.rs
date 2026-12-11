@@ -1,6 +1,6 @@
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::{chunk::ChunkConfig, lighting::LightingEngineConfig};
+use crate::{antixray::AntiXrayConfig, chunk::ChunkConfig, lighting::LightingEngineConfig};
 
 /// Configuration for world and level-specific settings.
 ///
@@ -23,6 +23,10 @@ pub struct LevelConfig {
     #[serde(default)]
     #[toml(default = Self::default().entity_islands)]
     pub entity_islands: EntityIslandsConfig,
+    /// Client-side ore obfuscation for Java chunk packets.
+    #[serde(default)]
+    #[toml(default = Self::default().anti_xray)]
+    pub anti_xray: AntiXrayConfig,
     // TODO: More options
 }
 
@@ -89,6 +93,7 @@ impl Default for LevelConfig {
             lighting: LightingEngineConfig::default(),
             autosave_ticks: default_autosave_ticks(),
             entity_islands: EntityIslandsConfig::default(),
+            anti_xray: AntiXrayConfig::default(),
         }
     }
 }

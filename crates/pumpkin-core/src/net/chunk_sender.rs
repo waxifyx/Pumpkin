@@ -6,6 +6,7 @@ use std::num::NonZero;
 use std::sync::{Arc, Weak};
 use tracing::warn;
 
+use crate::antixray::AntiXray;
 use crate::net::java::chunk_data::CChunkData;
 use pumpkin_data::packet::CURRENT_MC_VERSION;
 use pumpkin_protocol::codec::var_int::VarInt;
@@ -28,6 +29,32 @@ const MAX_CONCURRENT_BATCHES: u16 = 10;
 const MAX_ENCODE_ATTEMPTS: u8 = 3;
 /// Ticks a chunk cancelled by `ChunkSend` waits before it is offered again.
 const CANCELLED_RETRY_TICKS: u64 = 20;
+
+/// Encodes a chunk's plain Java payload, packet id included.
+pub fn encode_base_payload(
+    chunk: &Arc<ChunkData>,
+    anti_xray: &AntiXray,
+    level: &Level,
+    neighbors: [Option<(Weak<ChunkData>, u64)>; 4],
+) -> Option<BaseEncodedChunk> {
+    // Read before serializing: a write that lands during serialization makes the recorded
+    // version older than the chunk, so the entry is discarded next lookup instead of reused.
+    let version = chunk.version.load(std::sync::atomic::Ordering::Relaxed);
+    let mut chunk_buf = Vec::with_capacity(32 * 1024);
+    chunk_buf
+        .write_var_int(&VarInt(CChunkData::to_id(CURRENT_MC_VERSION)))
+        .ok()?;
+    CChunkData(chunk)
+        .write_packet_data_anti_xray(&mut chunk_buf, &CURRENT_MC_VERSION, anti_xray, level)
+        .ok()?;
+
+    Some(BaseEncodedChunk {
+        payload: Bytes::from(chunk_buf),
+        chunk_ref: Arc::downgrade(chunk),
+        version,
+        neighbors,
+    })
+}
 
 pub struct PreparedChunk {
     pub position: Vector2<i32>,
@@ -105,6 +132,78 @@ impl EncodedChunk {
     }
 }
 
+/// Serialized payload shared by every player with identical settings.
+///
+/// `version` is the chunk's block-write counter when the bytes were produced: a later write
+/// invalidates the entry without taking the chunk's locks.
+pub struct BaseEncodedChunk {
+    pub payload: Bytes,
+    chunk_ref: Weak<ChunkData>,
+    version: u64,
+    /// The four horizontal neighbours when the payload was built. Their blocks decide this
+    /// chunk's edge visibility, so a changed or reloaded neighbour invalidates the payload.
+    neighbors: [Option<(Weak<ChunkData>, u64)>; 4],
+}
+
+impl BaseEncodedChunk {
+    #[must_use]
+    pub fn is_fresh_for(
+        &self,
+        chunk: &Arc<ChunkData>,
+        neighbors: &[Option<(Weak<ChunkData>, u64)>; 4],
+    ) -> bool {
+        self.chunk_ref
+            .upgrade()
+            .is_some_and(|held| Arc::ptr_eq(&held, chunk))
+            && self.version == chunk.version.load(std::sync::atomic::Ordering::Relaxed)
+            && self
+                .neighbors
+                .iter()
+                .zip(neighbors)
+                .all(|(stored, current)| same_snapshot(stored.as_ref(), current.as_ref()))
+    }
+}
+
+/// Whether a neighbour is the same chunk instance at the same revision.
+///
+/// The identity matters because a reloaded chunk starts its counter again, so an equal
+/// revision alone does not prove the bytes are still correct.
+fn same_snapshot(
+    stored: Option<&(Weak<ChunkData>, u64)>,
+    current: Option<&(Weak<ChunkData>, u64)>,
+) -> bool {
+    let (Some((stored_chunk, stored_version)), Some((current_chunk, current_version))) =
+        (stored, current)
+    else {
+        return stored.is_none() && current.is_none();
+    };
+    if stored_version != current_version {
+        return false;
+    }
+    match (stored_chunk.upgrade(), current_chunk.upgrade()) {
+        (Some(stored), Some(current)) => Arc::ptr_eq(&stored, &current),
+        _ => false,
+    }
+}
+
+/// Identity and revision of the four horizontal neighbours, `None` while unloaded.
+fn neighbor_versions(level: &Level, pos: Vector2<i32>) -> [Option<(Weak<ChunkData>, u64)>; 4] {
+    [
+        Vector2::new(pos.x - 1, pos.y),
+        Vector2::new(pos.x + 1, pos.y),
+        Vector2::new(pos.x, pos.y - 1),
+        Vector2::new(pos.x, pos.y + 1),
+    ]
+    .map(|neighbor| {
+        level.loaded_chunks.get(&neighbor).map(|chunk| {
+            (
+                Arc::downgrade(chunk.value()),
+                chunk.version.load(std::sync::atomic::Ordering::Relaxed),
+            )
+        })
+    })
+}
+
 /// A committed Bedrock dispatch whose packet is still being encoded.
 #[derive(Debug)]
 struct AwaitingDelivery {
@@ -155,6 +254,12 @@ impl ChunkSender {
             send_quota: 0.0,
             max_in_flight: 1,
         }
+    }
+
+    /// Whether this chunk was already queued to the client.
+    #[must_use]
+    pub fn is_sent(&self, position: Vector2<i32>) -> bool {
+        self.sent_chunks.contains(&position)
     }
 
     pub fn reset(&mut self) {
@@ -556,6 +661,56 @@ impl ChunkSender {
             .collect()
     }
 
+    /// Encodes chunks for one player with anti-xray applied.
+    ///
+    /// The finished payload is shared through `base_cache`; every viewer of the same chunk gets
+    /// the same bytes, which is what Paper's per-packet randomization buys in practice.
+    pub fn encode_batch_anti_xray(
+        batch: &PreparedBatch,
+        base_cache: &dashmap::DashMap<Vector2<i32>, Arc<BaseEncodedChunk>>,
+        anti_xray: &AntiXray,
+        level: &Level,
+    ) -> Vec<EncodedChunk> {
+        batch
+            .chunks
+            .par_iter()
+            .filter_map(|candidate| {
+                let pos = candidate.position;
+                let chunk = &candidate.chunk;
+                // The cached payload is already obfuscated and filtered.
+                let base = Self::cache_base_payload(base_cache, pos, chunk, anti_xray, level)?;
+
+                Some(EncodedChunk {
+                    position: pos,
+                    payload: base.payload.clone(),
+                    chunk_ref: Arc::downgrade(chunk),
+                })
+            })
+            .collect()
+    }
+
+    /// Returns the shared plain payload for `chunk`, encoding it when absent or stale.
+    pub fn cache_base_payload(
+        cache: &dashmap::DashMap<Vector2<i32>, Arc<BaseEncodedChunk>>,
+        pos: Vector2<i32>,
+        chunk: &Arc<ChunkData>,
+        anti_xray: &AntiXray,
+        level: &Level,
+    ) -> Option<Arc<BaseEncodedChunk>> {
+        // Captured before encoding: a change that lands mid-encode leaves this value older
+        // than reality, which only causes an unnecessary re-encode next lookup.
+        let neighbors = neighbor_versions(level, pos);
+        if let Some(cached) = cache.get(&pos)
+            && cached.is_fresh_for(chunk, &neighbors)
+        {
+            return Some(Arc::clone(cached.value()));
+        }
+
+        let base = Arc::new(encode_base_payload(chunk, anti_xray, level, neighbors)?);
+        cache.insert(pos, Arc::clone(&base));
+        Some(base)
+    }
+
     /// Chunks `encode_batch` dropped stay pending, retried a bounded number of times.
     fn settle_unencoded(&mut self, batch: &PreparedBatch, encoded_chunks: &[EncodedChunk]) {
         for candidate in &batch.chunks {
@@ -701,6 +856,87 @@ impl Default for ChunkSender {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn base_payload_is_rebuilt_when_a_neighbour_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let world = crate::entity::ai::test_support::world(&dir);
+        let position = Vector2::new(0, 0);
+        let chunk = ChunkData::empty_sync(0, 0);
+        let neighbour = ChunkData::empty_sync(1, 0);
+        world
+            .level
+            .loaded_chunks
+            .insert(Vector2::new(1, 0), neighbour.clone());
+
+        let config = pumpkin_config::antixray::AntiXrayConfig {
+            enabled: true,
+            ..pumpkin_config::antixray::AntiXrayConfig::default()
+        };
+        let anti_xray = AntiXray::new(&config, world.dimension.clone()).unwrap();
+        let cache = dashmap::DashMap::new();
+
+        let first =
+            ChunkSender::cache_base_payload(&cache, position, &chunk, &anti_xray, &world.level)
+                .unwrap();
+        let cached =
+            ChunkSender::cache_base_payload(&cache, position, &chunk, &anti_xray, &world.level)
+                .unwrap();
+        assert!(Arc::ptr_eq(&first, &cached));
+
+        let _ = neighbour.set_block_absolute_y_if(
+            0,
+            0,
+            0,
+            pumpkin_data::Block::STONE.default_state.id,
+            |_| true,
+        );
+
+        let rebuilt =
+            ChunkSender::cache_base_payload(&cache, position, &chunk, &anti_xray, &world.level)
+                .unwrap();
+        assert!(
+            !Arc::ptr_eq(&first, &rebuilt),
+            "a neighbour write changes edge visibility and must rebuild the payload"
+        );
+    }
+
+    #[tokio::test]
+    async fn base_payload_is_rebuilt_when_a_neighbour_reloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let world = crate::entity::ai::test_support::world(&dir);
+        let position = Vector2::new(0, 0);
+        let chunk = ChunkData::empty_sync(0, 0);
+        world
+            .level
+            .loaded_chunks
+            .insert(Vector2::new(1, 0), ChunkData::empty_sync(1, 0));
+
+        let config = pumpkin_config::antixray::AntiXrayConfig {
+            enabled: true,
+            ..pumpkin_config::antixray::AntiXrayConfig::default()
+        };
+        let anti_xray = AntiXray::new(&config, world.dimension.clone()).unwrap();
+        let cache = dashmap::DashMap::new();
+
+        let first =
+            ChunkSender::cache_base_payload(&cache, position, &chunk, &anti_xray, &world.level)
+                .unwrap();
+
+        // A reloaded neighbour starts at revision 0 again, like the one before it.
+        world
+            .level
+            .loaded_chunks
+            .insert(Vector2::new(1, 0), ChunkData::empty_sync(1, 0));
+        let rebuilt =
+            ChunkSender::cache_base_payload(&cache, position, &chunk, &anti_xray, &world.level)
+                .unwrap();
+
+        assert!(
+            !Arc::ptr_eq(&first, &rebuilt),
+            "an equal revision on a different chunk instance must not count as fresh"
+        );
+    }
 
     #[test]
     fn bedrock_batch_moves_pending_chunks_to_sent() {

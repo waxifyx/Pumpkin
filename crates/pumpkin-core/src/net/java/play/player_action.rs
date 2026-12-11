@@ -71,6 +71,16 @@ impl JavaClient {
                         return;
                     }
 
+                    // Only a dig that may actually change the world reveals its surroundings,
+                    // so a protected block cannot be clicked to scan for ores.
+                    let protected = world.is_in_protected_region(&position)
+                        || world.is_in_spawn_protection(player, &position);
+                    if let Some(anti_xray) = &world.anti_xray
+                        && !protected
+                    {
+                        anti_xray.on_player_left_click_block(&world, position);
+                    }
+
                     // TODO: do validation
                     // TODO: Config
                     if gamemode == GameMode::Creative {

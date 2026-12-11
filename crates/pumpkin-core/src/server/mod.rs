@@ -238,6 +238,17 @@ impl Server {
         plugin_loaders: Vec<Arc<dyn PluginLoader>>,
     ) -> Result<Arc<Self>, WorldInfoError> {
         let permission_manager = Arc::new(PermissionManager::new());
+        if advanced_config.world.anti_xray.enabled {
+            permission_manager.register_permission_or_panic(
+                pumpkin_util::permission::Permission::new(
+                    crate::antixray::BYPASS_PERMISSION,
+                    "Bypass anti-xray obfuscation",
+                    pumpkin_util::permission::PermissionDefault::Op(
+                        pumpkin_util::PermissionLvl::Four,
+                    ),
+                ),
+            );
+        }
         // First register the default commands. After that, plugins can put in their own.
         let command_dispatcher = ArcSwap::from_pointee(default_dispatcher(
             &permission_manager,
@@ -540,12 +551,14 @@ impl Server {
                 dim.clone(),
                 generator,
             );
+            let anti_xray = crate::antixray::AntiXray::new(&config.anti_xray, dim.clone());
             let world = Arc::new(World::load(
                 level.clone(),
                 server.level_info.clone(),
                 dim,
                 block_registry.clone(),
                 Arc::downgrade(&server),
+                anti_xray,
             ));
             let portal: Arc<dyn WorldPortalExt> = Arc::new(WorldPortal(world.clone()));
             level.world_portal.store(Arc::new(Some(portal)));
@@ -624,7 +637,8 @@ impl Server {
             .with_dimension_type_attributes(dimension);
         let level =
             pumpkin_world::dimension::into_level(dimension.clone(), &config, world_path, seed);
-        let world: World = World::load(level.clone(), l_info, dimension, registry, weak);
+        let anti_xray = crate::antixray::AntiXray::new(&config.anti_xray, dimension.clone());
+        let world: World = World::load(level.clone(), l_info, dimension, registry, weak, anti_xray);
         let world = Arc::new(world);
         let portal: Arc<dyn WorldPortalExt> = Arc::new(WorldPortal(world.clone()));
         level.world_portal.store(Arc::new(Some(portal)));

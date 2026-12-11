@@ -319,6 +319,8 @@ pub struct World {
     pub level_time: std::sync::Mutex<LevelTime>,
     /// The type of dimension the world is in.
     pub dimension: Dimension,
+    /// Client-side ore obfuscation for Java chunk packets, when enabled.
+    pub anti_xray: Option<crate::antixray::AntiXray>,
     pub sea_level: i32,
     pub min_y: i32,
     /// The world's weather, including rain and thunder levels.
@@ -365,6 +367,9 @@ pub struct World {
     /// Living non-player targets whose damage a plugin runtime decides.
     target_damage_admissions: target_damage_admission::TargetDamageAdmissions,
     pub(crate) encoded_chunk_cache: DashMap<Vector2<i32>, crate::net::chunk_sender::EncodedChunk>,
+    /// Plain chunk payloads shared by anti-xray viewers, obfuscated into a copy per send.
+    pub(crate) anti_xray_base_cache:
+        DashMap<Vector2<i32>, std::sync::Arc<crate::net::chunk_sender::BaseEncodedChunk>>,
     /// Entity tracker responsible for tracking entity visibility and sending delta/status packets to watchers.
     pub entity_tracker: entity_tracker::EntityTracker,
 }
@@ -465,6 +470,7 @@ impl World {
         dimension: Dimension,
         block_registry: Arc<BlockRegistry>,
         server: Weak<Server>,
+        anti_xray: Option<crate::antixray::AntiXray>,
     ) -> Self {
         // TODO
         let generation_settings = NoiseSettings::from_dimension(&dimension);
@@ -530,6 +536,7 @@ impl World {
             )),
             level_time: std::sync::Mutex::new(LevelTime::new()),
             dimension,
+            anti_xray,
             weather: std::sync::Mutex::new(Weather::new()),
             block_registry,
             sea_level: generation_settings.sea_level,
@@ -561,6 +568,7 @@ impl World {
             protected_regions: protected_regions::ProtectedRegions::default(),
             target_damage_admissions: target_damage_admission::TargetDamageAdmissions::default(),
             encoded_chunk_cache: DashMap::new(),
+            anti_xray_base_cache: DashMap::new(),
             entity_tracker: entity_tracker::EntityTracker::new(),
         }
     }
@@ -1972,6 +1980,7 @@ impl World {
             player.tick(server);
         });
         self.encoded_chunk_cache.clear();
+        self.anti_xray_base_cache.clear();
         // Vanilla `ServerPlayer.pushEntities`: one player after another, not while frozen
         if server.tick_rate_manager.runs_normally() {
             for player in players.iter() {
@@ -6366,6 +6375,10 @@ impl World {
     ) -> BlockStateId {
         if !flags.contains(BlockFlags::FORCE_STATE) && replaced_block_state_id == block_state_id {
             return block_state_id;
+        }
+
+        if let Some(anti_xray) = &self.anti_xray {
+            anti_xray.on_block_change(self, *position, replaced_block_state_id, block_state_id);
         }
 
         let old_block = Block::from_state_id(replaced_block_state_id);
