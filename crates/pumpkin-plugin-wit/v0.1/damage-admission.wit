@@ -1,19 +1,21 @@
 package pumpkin:plugin@0.1.0;
 
-/// Host-side admission for hits aimed at a target the plugin registered as a
-/// synthetic core. The host calls this only after its own plugin vetoes have
-/// run and only for targets it has registered; the interface is otherwise
-/// dormant.
+/// Host-side admission for hits aimed at a living non-player entity the plugin
+/// registered as a damage target. The host calls this only after its damage
+/// events have run and only for targets it has registered; the interface is
+/// otherwise dormant.
 interface damage-admission {
     use uuid.{uuid};
     use damage-types.{damage-type};
 
-    /// Returns whether the host may apply the hit.
+    /// Returns whether the hit is admitted.
     ///
     /// `attacker` is the resolved attacking player, or none when the host
-    /// cannot attribute the hit to a player. The host must not apply the hit
-    /// when this returns false. Returning true only admits the hit; it does
-    /// not replace the host's own damage calculation.
+    /// cannot attribute the hit to a player. `damage` is the amount after the
+    /// damage events edited it, before native target armor, cooldown, and
+    /// effects. Returning false refuses the hit, like a cancelled damage event.
+    /// Returning true reports success to the caller while skipping the native
+    /// target effects; caller-side success effects still run.
     admit-damage: func(
         world-name: string,
         dimension: string,

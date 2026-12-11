@@ -82,6 +82,8 @@ pub mod commands;
 #[cfg(feature = "damage-admission")]
 /// Optional damage-admission export types.
 pub mod damage_admission;
+/// Damage-target registration utilities.
+pub mod damage_target;
 /// Datapack management and query utilities.
 pub mod datapack;
 /// Display and interaction entity utilities and builders.
@@ -511,11 +513,14 @@ pub trait Plugin: Send + Sync {
         Err("This plugin cannot receive messages.".to_string())
     }
 
-    /// Decides whether the host may apply a hit to a registered synthetic core
-    /// target. Only the `damage-admission` feature exports this callback.
+    /// Decides a hit aimed at a registered living non-player target. Only the
+    /// `damage-admission` feature exports this callback.
     ///
-    /// This runs after the host's plugin vetoes and before its target-wide
-    /// native cooldown. Return `true` to admit the hit and `false` to deny it.
+    /// This runs after the host's damage events and before its native target
+    /// armor, cooldown, and effects. The request amount is the value after the
+    /// damage events edited it. Return `false` to refuse the hit, like a cancelled
+    /// damage event. Return `true` to report success while skipping the native
+    /// target effects; caller-side success effects still run.
     #[cfg(feature = "damage-admission")]
     fn admit_damage(&self, _request: damage_admission::DamageRequest) -> bool;
 }

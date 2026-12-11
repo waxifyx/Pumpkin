@@ -5,12 +5,21 @@
 
 use crate::bindings::PluginPre;
 use pumpkin_core::plugin::PluginMetadata;
+use pumpkin_core::world::TargetDamageOwnerId;
 use pumpkin_wasm_host_common::{
     concurrent_store::LegacySyncReentry, plugin::PluginInitError, state::PluginHostState,
 };
 use std::ops::Deref;
+use std::sync::atomic::{AtomicU64, Ordering};
 use wasmtime::component::{HasSelf, InstancePre, Linker};
 use wasmtime::{Engine, Store};
+
+/// Owner ids are unique per loaded plugin runtime and never reused.
+static NEXT_TARGET_DAMAGE_OWNER: AtomicU64 = AtomicU64::new(1);
+
+fn next_target_damage_owner() -> TargetDamageOwnerId {
+    TargetDamageOwnerId::new(NEXT_TARGET_DAMAGE_OWNER.fetch_add(1, Ordering::Relaxed))
+}
 
 mod bindings;
 
@@ -22,6 +31,7 @@ pub mod common;
 pub mod context;
 pub mod damage_admission;
 pub mod damage_attribution;
+pub mod damage_target;
 pub mod datapack;
 pub mod display;
 pub mod enchantment;
@@ -60,6 +70,7 @@ pub use crate::bindings::pumpkin;
 pub struct Plugin {
     exports: bindings::Plugin,
     damage_admission: Option<damage_admission::DamageAdmission>,
+    target_damage_owner: TargetDamageOwnerId,
 }
 
 impl Plugin {
@@ -67,6 +78,12 @@ impl Plugin {
     #[must_use]
     pub const fn damage_admission(&self) -> Option<damage_admission::DamageAdmission> {
         self.damage_admission
+    }
+
+    /// Returns the owner id of this runtime's damage-target registrations.
+    #[must_use]
+    pub const fn target_damage_owner(&self) -> TargetDamageOwnerId {
+        self.target_damage_owner
     }
 }
 
@@ -423,6 +440,7 @@ pub async fn init_plugin(
     let plugin = Plugin {
         exports,
         damage_admission,
+        target_damage_owner: next_target_damage_owner(),
     };
 
     legacy_sync_reentry

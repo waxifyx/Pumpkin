@@ -1,8 +1,12 @@
-//! Optional guest export for admitting hits to registered synthetic core targets.
+//! Optional guest export for admitting hits to registered living non-player targets.
 //!
 //! The canonical `plugin` world does not require this export. A guest that
 //! opted in declares the separate `plugin-with-damage-admission` world; the
 //! host detects the export after instantiation and leaves legacy guests alone.
+//!
+//! Returning false refuses the hit, like a cancelled damage event. Returning
+//! true reports success to the caller while skipping the native target effects;
+//! caller-side success effects still run.
 
 use wasmtime::Store;
 use wasmtime::component::types::ComponentItem;
@@ -31,7 +35,8 @@ pub struct DamageRequest {
     pub target_id: i32,
     /// Resolved attacking player, when the host could attribute the hit.
     pub attacker: Option<Uuid>,
-    /// Damage before the host's native mob effects.
+    /// Damage after the damage events edited it, before native target armor,
+    /// cooldown, and effects.
     pub damage: f32,
     /// Damage type the host attributes the hit to.
     pub damage_type: DamageType,
@@ -97,9 +102,12 @@ impl DamageAdmission {
 
 /// Calls the optional damage-admission export for `plugin`.
 ///
-/// Returns `Ok(None)` when the guest did not opt in. The caller is responsible
-/// for only calling this for a registered synthetic core target and for placing
-/// the call after its plugin vetoes.
+/// Returns `Ok(None)` when the guest did not opt in. A `false` result refuses the
+/// hit, like a cancelled damage event; a `true` result reports success while
+/// skipping the native target effects, and caller-side success effects still run.
+/// The caller is responsible
+/// for only calling this for a registered living non-player target and for placing
+/// the call after its damage events.
 pub async fn call_damage_admission(
     plugin: &WasmPlugin,
     request: DamageRequest,

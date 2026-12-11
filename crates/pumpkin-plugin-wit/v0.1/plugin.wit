@@ -39,6 +39,8 @@ world plugin {
     import loaded-blocks;
     /// Provides read-only player attribution for direct entity damage IDs.
     import damage-attribution;
+    /// Provides runtime-only damage-target registration.
+    import damage-target;
     /// Provides entity types and manipulation.
     import entity;
     /// Provides boss bar creation and management.
