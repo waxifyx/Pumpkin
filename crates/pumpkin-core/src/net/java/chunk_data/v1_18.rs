@@ -1,4 +1,5 @@
 use super::util::write_compound_nbt;
+use crate::antixray::{AntiXray, ChunkPacketInfo, SectionPacketInfo};
 use pumpkin_protocol::codec::bit_set::BitSet;
 use pumpkin_protocol::codec::var_int::VarInt;
 use pumpkin_protocol::ser::NetworkWriteExt;
@@ -8,14 +9,25 @@ use pumpkin_util::version::JavaMinecraftVersion;
 use pumpkin_world::chunk::ChunkData;
 use pumpkin_world::chunk::format::LightContainer;
 use pumpkin_world::chunk::palette::NetworkPalette;
+use pumpkin_world::level::Level;
 use std::io::Write;
 
 /// Serializes chunk data for Minecraft 1.18+ through 26.2+.
-#[expect(clippy::too_many_lines)]
 pub fn write_chunk_data(
+    chunk: &ChunkData,
+    write: impl Write,
+    version: &JavaMinecraftVersion,
+) -> Result<(), WritingError> {
+    write_chunk_data_with_anti_xray(chunk, write, version, None)
+}
+
+/// Serializes chunk data, optionally obfuscating hidden blocks for one player.
+#[expect(clippy::too_many_lines)]
+pub fn write_chunk_data_with_anti_xray(
     chunk: &ChunkData,
     mut write: impl Write,
     version: &JavaMinecraftVersion,
+    anti_xray: Option<(&AntiXray, &Level)>,
 ) -> Result<(), WritingError> {
     write.write_i32_be(chunk.x)?;
     write.write_i32_be(chunk.z)?;
@@ -71,6 +83,7 @@ pub fn write_chunk_data(
 
     {
         let mut blocks_and_biomes_buf = Vec::new();
+        let mut packet_info = anti_xray.map(|_| ChunkPacketInfo::new(chunk.section.count));
         let block_sections = chunk
             .section
             .block_sections
@@ -84,7 +97,9 @@ pub fn write_chunk_data(
 
         let mut zero_bytes_count = 0;
 
-        for (block_palette, biome_palette) in block_sections.iter().zip(biome_sections.iter()) {
+        for (section_index, (block_palette, biome_palette)) in
+            block_sections.iter().zip(biome_sections.iter()).enumerate()
+        {
             let non_empty_block_count = block_palette.non_air_block_count() as i16;
             blocks_and_biomes_buf.write_i16_be(non_empty_block_count)?;
             if version >= &JavaMinecraftVersion::V_26_1 {
@@ -93,12 +108,31 @@ pub fn write_chunk_data(
                 blocks_and_biomes_buf.write_i16_be(liquid_count)?;
             }
 
-            let block_network = block_palette.convert_network();
+            let section_y = (chunk.section.min_y >> 4) + section_index as i32;
+            let mut preset_values = Vec::new();
+            if let Some((anti_xray, _)) = anti_xray
+                && let Some(presets) = anti_xray.get_preset_block_states(section_y)
+            {
+                preset_values.extend_from_slice(presets);
+            }
+            let modify = !preset_values.is_empty();
+
+            let block_network = if modify {
+                let mut unique = Vec::new();
+                for &preset in &preset_values {
+                    if !unique.contains(&preset) {
+                        unique.push(preset);
+                    }
+                }
+                block_palette.convert_network_with_presets(&unique)
+            } else {
+                block_palette.convert_network()
+            };
             blocks_and_biomes_buf.write_u8(block_network.bits_per_entry)?;
 
-            match block_network.palette {
+            match &block_network.palette {
                 NetworkPalette::Single(registry_id) => {
-                    blocks_and_biomes_buf.write_var_int(&registry_id.into())?;
+                    blocks_and_biomes_buf.write_var_int(&(*registry_id).into())?;
                 }
                 NetworkPalette::Indirect(palette) => {
                     blocks_and_biomes_buf.write_var_int(&palette.len().try_into().map_err(
@@ -110,20 +144,57 @@ pub fn write_chunk_data(
                         },
                     )?)?;
                     for registry_id in palette {
-                        blocks_and_biomes_buf.write_var_int(&registry_id.into())?;
+                        blocks_and_biomes_buf.write_var_int(&(*registry_id).into())?;
                     }
                 }
                 NetworkPalette::Direct => {}
             }
 
+            // Record where the first packed long starts, after any list length prefix.
             if version <= &JavaMinecraftVersion::V_1_21_4 {
-                blocks_and_biomes_buf.write_list(&block_network.packed_data, |buf, &packed| {
-                    buf.write_i64_be(packed)
-                })?;
-            } else {
-                for packed in &block_network.packed_data {
-                    blocks_and_biomes_buf.write_i64_be(*packed)?;
-                }
+                blocks_and_biomes_buf
+                    .write_var_int(&(block_network.packed_data.len() as i32).into())?;
+            }
+            let packed_data_offset = blocks_and_biomes_buf.len();
+            for packed in &block_network.packed_data {
+                blocks_and_biomes_buf.write_i64_be(*packed)?;
+            }
+
+            if let Some(info) = packet_info.as_mut()
+                && modify
+            {
+                let palette = match &block_network.palette {
+                    NetworkPalette::Single(registry_id) => Some(vec![*registry_id]),
+                    NetworkPalette::Indirect(palette) => Some(palette.to_vec()),
+                    NetworkPalette::Direct => None,
+                };
+                let below_top = (section_index > 0).then(|| {
+                    let below = &block_sections[section_index - 1];
+                    let mut layer = [0u16; 256];
+                    for z in 0..16 {
+                        for x in 0..16 {
+                            layer[z * 16 + x] = below.get(x, 15, z).as_u16();
+                        }
+                    }
+                    layer
+                });
+                let above_bottom = block_sections.get(section_index + 1).map(|above| {
+                    let mut layer = [0u16; 256];
+                    for z in 0..16 {
+                        for x in 0..16 {
+                            layer[z * 16 + x] = above.get(x, 0, z).as_u16();
+                        }
+                    }
+                    layer
+                });
+                info.sections[section_index] = Some(SectionPacketInfo {
+                    bits_per_entry: block_network.bits_per_entry,
+                    palette,
+                    packed_data_offset,
+                    preset_values,
+                    below_top,
+                    above_bottom,
+                });
             }
 
             let biome_network = biome_palette.convert_network();
@@ -165,6 +236,13 @@ pub fn write_chunk_data(
                 zero_bytes_count += VarInt(block_storage_len).written_size()
                     + VarInt(biome_storage_len).written_size();
             }
+        }
+
+        drop(block_sections);
+        drop(biome_sections);
+
+        if let (Some((anti_xray, level)), Some(info)) = (anti_xray, packet_info) {
+            anti_xray.obfuscate(&mut blocks_and_biomes_buf, &info, chunk, level);
         }
 
         if version == &JavaMinecraftVersion::V_1_21_5 && zero_bytes_count > 0 {

@@ -3596,9 +3596,24 @@ impl Player {
                         }
                         _ => Vec::new(),
                     };
-                    let encoded = crate::net::ChunkSender::encode_batch_shared(
-                        &batch,
-                        &world.encoded_chunk_cache,
+                    let anti_xray = world
+                        .anti_xray
+                        .as_ref()
+                        .filter(|anti_xray| anti_xray.should_modify(server, self));
+                    let encoded = anti_xray.map_or_else(
+                        || {
+                            crate::net::ChunkSender::encode_batch_shared(
+                                &batch,
+                                &world.encoded_chunk_cache,
+                            )
+                        },
+                        |anti_xray| {
+                            crate::net::ChunkSender::encode_batch_anti_xray(
+                                &batch,
+                                anti_xray,
+                                &world.level,
+                            )
+                        },
                     );
                     let current_epoch = self.chunk_send_epoch.load(Ordering::Relaxed);
                     let sent = self.chunk_sender.try_lock().map_or_else(

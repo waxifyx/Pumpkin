@@ -119,6 +119,7 @@ pub(crate) mod test_support {
             dimension,
             default_registry(),
             Weak::new(),
+            None,
         ))
     }
 }

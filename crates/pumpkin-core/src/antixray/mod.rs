@@ -1,0 +1,505 @@
+//! Paper-compatible Anti-Xray: obfuscates ores in Java chunk packets per player.
+//!
+//! The world keeps its real data. Only the serialized chunk packet a Java client receives is
+//! rewritten, following Paper's `ChunkPacketBlockControllerAntiXray`.
+
+mod bit_storage;
+mod layer;
+
+use std::cmp::min;
+
+use pumpkin_config::antixray::AntiXrayConfig;
+use pumpkin_data::dimension::Dimension;
+use pumpkin_data::{Block, BlockStateId};
+use pumpkin_util::math::position::BlockPos;
+use pumpkin_world::chunk::ChunkData;
+use pumpkin_world::level::Level;
+use tracing::warn;
+
+use crate::entity::player::Player;
+use crate::server::Server;
+use crate::world::World;
+use bit_storage::BitStorage;
+use layer::{LayerRandom, LayerSweeper, NeighborPlanes};
+
+/// Permission node that bypasses obfuscation when `use_permission` is enabled.
+pub const BYPASS_PERMISSION: &str = "pumpkin:antixray.bypass";
+
+const SECTION_SIZE: usize = 16;
+const MAX_UPDATE_RADIUS: u8 = 2;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum EngineMode {
+    Hide,
+    Obfuscate,
+    ObfuscateLayer,
+}
+
+/// Per-section data collected while a chunk packet is serialized.
+pub struct ChunkPacketInfo {
+    pub sections: Vec<Option<SectionPacketInfo>>,
+}
+
+impl ChunkPacketInfo {
+    #[must_use]
+    pub fn new(section_count: usize) -> Self {
+        Self {
+            sections: (0..section_count).map(|_| None).collect(),
+        }
+    }
+}
+
+/// Where one section's block data sits inside the serialized sections buffer.
+pub struct SectionPacketInfo {
+    pub bits_per_entry: u8,
+    /// Network palette ids, or `None` when the section uses the global palette.
+    pub palette: Option<Vec<u16>>,
+    /// Byte offset of the packed block data inside the sections buffer.
+    pub packed_data_offset: usize,
+    /// Candidate states for obfuscation, with duplicates kept for weighting.
+    pub preset_values: Vec<BlockStateId>,
+    /// Upper layer of the section below, indexed `z * 16 + x`.
+    pub below_top: Option<[u16; 256]>,
+    /// Lower layer of the section above, indexed `z * 16 + x`.
+    pub above_bottom: Option<[u16; 256]>,
+}
+
+/// Per-world anti-xray settings, precomputed for the state registry.
+pub struct AntiXray {
+    engine_mode: EngineMode,
+    max_block_height: i32,
+    max_block_height_update_position: i32,
+    update_radius: u8,
+    use_permission: bool,
+    dimension: Dimension,
+    preset_block_states_full: Vec<BlockStateId>,
+    preset_hide_overworld: [BlockStateId; 1],
+    preset_hide_deepslate: [BlockStateId; 1],
+    preset_hide_nether: [BlockStateId; 1],
+    preset_hide_end: [BlockStateId; 1],
+    solid_global: Box<[bool]>,
+    obfuscate_global: Box<[bool]>,
+}
+
+impl AntiXray {
+    /// Builds the controller for one world, or `None` when disabled.
+    #[must_use]
+    pub fn new(config: &AntiXrayConfig, dimension: Dimension) -> Option<Self> {
+        if !config.enabled {
+            return None;
+        }
+
+        let engine_mode = match config.engine_mode {
+            2 => EngineMode::Obfuscate,
+            3 => EngineMode::ObfuscateLayer,
+            _ => EngineMode::Hide,
+        };
+        let hidden_blocks = resolve_blocks(&config.hidden_blocks);
+        let replacement_blocks = resolve_blocks(&config.replacement_blocks);
+        let state_count = BlockStateId::COUNT as usize;
+
+        let mut obfuscate_global = vec![false; state_count].into_boxed_slice();
+        let mut preset_block_states_full = Vec::new();
+        match engine_mode {
+            EngineMode::Hide => {
+                for block in &hidden_blocks {
+                    mark_states(block, &mut obfuscate_global);
+                }
+            }
+            EngineMode::Obfuscate | EngineMode::ObfuscateLayer => {
+                for block in &replacement_blocks {
+                    mark_states(block, &mut obfuscate_global);
+                }
+                for block in hidden_blocks
+                    .iter()
+                    .filter(|block| !block.default_state.has_block_entity())
+                {
+                    mark_states(block, &mut obfuscate_global);
+                    preset_block_states_full.push(block.default_state.id);
+                }
+                if preset_block_states_full.is_empty() {
+                    preset_block_states_full.push(Block::DIAMOND_ORE.default_state.id);
+                }
+            }
+        }
+
+        let mut solid_global = vec![false; state_count].into_boxed_slice();
+        for index in 0..state_count {
+            let id = BlockStateId::new_or_air(index as u16);
+            let state = id.to_state();
+            let block = id.to_block();
+            solid_global[index] = (state.is_solid()
+                && block != &Block::SPAWNER
+                && block != &Block::BARRIER
+                && block != &Block::SHULKER_BOX
+                && block != &Block::SLIME_BLOCK
+                && block != &Block::MANGROVE_ROOTS)
+                || (config.lava_obscures && id == Block::LAVA.default_state.id);
+        }
+
+        let max_block_height = (config.max_block_height >> 4) << 4;
+        let update_radius = config.update_radius.min(MAX_UPDATE_RADIUS);
+
+        Some(Self {
+            engine_mode,
+            max_block_height,
+            max_block_height_update_position: max_block_height + i32::from(update_radius) - 1,
+            update_radius,
+            use_permission: config.use_permission,
+            dimension,
+            preset_block_states_full,
+            preset_hide_overworld: [Block::STONE.default_state.id],
+            preset_hide_deepslate: [Block::DEEPSLATE.default_state.id],
+            preset_hide_nether: [Block::NETHERRACK.default_state.id],
+            preset_hide_end: [Block::END_STONE.default_state.id],
+            solid_global,
+            obfuscate_global,
+        })
+    }
+
+    /// Whether this player's chunk packets are obfuscated.
+    #[must_use]
+    pub fn should_modify(&self, server: &Server, player: &Player) -> bool {
+        !self.use_permission
+            || !server.permission_manager.has_permission(
+                &player.gameprofile.id,
+                BYPASS_PERMISSION,
+                player.permission_lvl.load(),
+            )
+    }
+
+    /// Candidate preset states for a section, or `None` when the section is above the
+    /// configured height and must be sent untouched.
+    ///
+    /// Repeats are kept: they weight the random choice in engine modes 2 and 3.
+    #[must_use]
+    pub fn get_preset_block_states(&self, section_y: i32) -> Option<&[BlockStateId]> {
+        if section_y.saturating_mul(16) >= self.max_block_height {
+            return None;
+        }
+        match self.engine_mode {
+            EngineMode::Hide => {
+                if self.dimension == Dimension::THE_NETHER {
+                    Some(&self.preset_hide_nether)
+                } else if self.dimension == Dimension::THE_END {
+                    Some(&self.preset_hide_end)
+                } else if section_y < 0 {
+                    Some(&self.preset_hide_deepslate)
+                } else {
+                    Some(&self.preset_hide_overworld)
+                }
+            }
+            EngineMode::Obfuscate | EngineMode::ObfuscateLayer => {
+                Some(&self.preset_block_states_full)
+            }
+        }
+    }
+
+    /// Whether the state is one of the blocks hidden from clients.
+    #[must_use]
+    pub fn is_obfuscated(&self, state: BlockStateId) -> bool {
+        self.obfuscate_global
+            .get(state.as_u16() as usize)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    fn is_solid(&self, state: BlockStateId) -> bool {
+        self.solid_global
+            .get(state.as_u16() as usize)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    fn is_solid_u16(&self, state: u16) -> bool {
+        self.solid_global
+            .get(state as usize)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    fn is_obfuscated_u16(&self, state: u16) -> bool {
+        self.obfuscate_global
+            .get(state as usize)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Reveals real blocks around a block that turned from solid into non-solid.
+    pub fn on_block_change(
+        &self,
+        world: &World,
+        position: BlockPos,
+        old_state: BlockStateId,
+        new_state: BlockStateId,
+    ) {
+        if position.0.y <= self.max_block_height_update_position
+            && self.is_solid(old_state)
+            && !self.is_solid(new_state)
+        {
+            self.update_nearby_blocks(world, position);
+        }
+    }
+
+    /// Reveals real blocks around a block a player started digging.
+    pub fn on_player_left_click_block(&self, world: &World, position: BlockPos) {
+        if position.0.y <= self.max_block_height_update_position {
+            self.update_nearby_blocks(world, position);
+        }
+    }
+
+    fn update_nearby_blocks(&self, world: &World, position: BlockPos) {
+        let update = |dx: i32, dy: i32, dz: i32| {
+            let pos = BlockPos::new(position.0.x + dx, position.0.y + dy, position.0.z + dz);
+            let state = world.level.get_block_state(&pos);
+            if self.is_obfuscated(state) {
+                world.register_block_change(pos, state);
+            }
+        };
+        match self.update_radius {
+            0 => {}
+            1 => {
+                for (dx, dy, dz) in [
+                    (-1, 0, 0),
+                    (1, 0, 0),
+                    (0, -1, 0),
+                    (0, 1, 0),
+                    (0, 0, -1),
+                    (0, 0, 1),
+                ] {
+                    update(dx, dy, dz);
+                }
+            }
+            _ => {
+                for (dx, dy, dz) in [
+                    (-1, 0, 0),
+                    (-2, 0, 0),
+                    (-1, -1, 0),
+                    (-1, 1, 0),
+                    (-1, 0, -1),
+                    (-1, 0, 1),
+                    (1, 0, 0),
+                    (2, 0, 0),
+                    (1, -1, 0),
+                    (1, 1, 0),
+                    (1, 0, -1),
+                    (1, 0, 1),
+                    (0, -1, 0),
+                    (0, -2, 0),
+                    (0, -1, -1),
+                    (0, -1, 1),
+                    (0, 1, 0),
+                    (0, 2, 0),
+                    (0, 1, -1),
+                    (0, 1, 1),
+                    (0, 0, -1),
+                    (0, 0, -2),
+                    (0, 0, 1),
+                    (0, 0, 2),
+                ] {
+                    update(dx, dy, dz);
+                }
+            }
+        }
+    }
+
+    /// Rewrites the packed block data of one serialized chunk packet.
+    #[expect(clippy::too_many_lines)]
+    pub fn obfuscate(
+        &self,
+        buffer: &mut [u8],
+        info: &ChunkPacketInfo,
+        chunk: &ChunkData,
+        level: &Level,
+    ) {
+        let min_section_y = chunk.section.min_y >> 4;
+        let max_section_index = min(
+            (self.max_block_height >> 4) - min_section_y,
+            chunk.section.count as i32,
+        ) - 1;
+        if max_section_index < 0 {
+            return;
+        }
+
+        let mut storage = BitStorage::new(buffer);
+        let mut sweeper = LayerSweeper::new();
+
+        for section_index in 0..=max_section_index as usize {
+            let Some(section_info) = info.sections.get(section_index).and_then(Option::as_ref)
+            else {
+                continue;
+            };
+            if section_info.bits_per_entry == 0 || section_info.preset_values.is_empty() {
+                continue;
+            }
+
+            let (solid, obfuscate) = section_info.palette.as_ref().map_or_else(
+                || (Vec::new(), Vec::new()),
+                |palette| {
+                    (
+                        palette
+                            .iter()
+                            .map(|&id| self.is_solid_u16(id))
+                            .collect::<Vec<_>>(),
+                        palette
+                            .iter()
+                            .map(|&id| self.is_obfuscated_u16(id))
+                            .collect::<Vec<_>>(),
+                    )
+                },
+            );
+            let preset_bits: Vec<u32> = section_info
+                .preset_values
+                .iter()
+                .map(|preset| {
+                    section_info
+                        .palette
+                        .as_ref()
+                        .map_or(u32::from(preset.as_u16()), |palette| {
+                            palette
+                                .iter()
+                                .position(|&id| id == preset.as_u16())
+                                .unwrap_or(0) as u32
+                        })
+                })
+                .collect();
+            let mut random = LayerRandom::new(self.engine_mode, preset_bits.len() as u32);
+            let planes = NeighborPlanes::load(level, chunk.x, chunk.z, section_index);
+
+            storage.set_writer_index(section_info.packed_data_offset);
+            let previous_processed = section_index > 0
+                && info.sections[section_index - 1]
+                    .as_ref()
+                    .is_some_and(|section| section.bits_per_entry != 0);
+            if !previous_processed {
+                storage.set_reader_bits(u32::from(section_info.bits_per_entry));
+                storage.set_reader_index(section_info.packed_data_offset);
+                let skip_first_layer = section_index == 0;
+                for z in 0..SECTION_SIZE {
+                    for x in 0..SECTION_SIZE {
+                        sweeper.current[z][x] = true;
+                        sweeper.next[z][x] = skip_first_layer
+                            || section_info.below_top.is_none_or(|layer| {
+                                !self.is_solid_u16(layer[z * SECTION_SIZE + x])
+                            });
+                    }
+                }
+                storage.set_writer_bits(0);
+                sweeper.obfuscate_layer(
+                    -1,
+                    &mut storage,
+                    &solid,
+                    &obfuscate,
+                    &preset_bits,
+                    &planes,
+                    &self.solid_global,
+                    &self.obfuscate_global,
+                    &mut random,
+                );
+            }
+
+            storage.set_writer_bits(u32::from(section_info.bits_per_entry));
+            for y in 0..15 {
+                sweeper.rotate();
+                random.next_layer();
+                sweeper.obfuscate_layer(
+                    y,
+                    &mut storage,
+                    &solid,
+                    &obfuscate,
+                    &preset_bits,
+                    &planes,
+                    &self.solid_global,
+                    &self.obfuscate_global,
+                    &mut random,
+                );
+            }
+
+            let next_section = info
+                .sections
+                .get(section_index + 1)
+                .and_then(Option::as_ref);
+            let next_processed = next_section.is_some_and(|section| section.bits_per_entry != 0);
+            if section_index as i32 == max_section_index || !next_processed {
+                if let Some(above) = &section_info.above_bottom {
+                    sweeper.rotate();
+                    for z in 0..SECTION_SIZE {
+                        for x in 0..SECTION_SIZE {
+                            if !self.is_solid_u16(above[z * SECTION_SIZE + x]) {
+                                sweeper.current[z][x] = true;
+                            }
+                        }
+                    }
+                    storage.set_reader_bits(0);
+                    sweeper.force_solid_zero = true;
+                    random.next_layer();
+                    sweeper.obfuscate_layer(
+                        15,
+                        &mut storage,
+                        &solid,
+                        &obfuscate,
+                        &preset_bits,
+                        &planes,
+                        &self.solid_global,
+                        &self.obfuscate_global,
+                        &mut random,
+                    );
+                    sweeper.force_solid_zero = false;
+                }
+            } else if let Some(next_section) = next_section {
+                storage.set_reader_bits(u32::from(next_section.bits_per_entry));
+                storage.set_reader_index(next_section.packed_data_offset);
+                let (next_solid, next_obfuscate) = next_section.palette.as_ref().map_or_else(
+                    || (Vec::new(), Vec::new()),
+                    |palette| {
+                        (
+                            palette
+                                .iter()
+                                .map(|&id| self.is_solid_u16(id))
+                                .collect::<Vec<_>>(),
+                            palette
+                                .iter()
+                                .map(|&id| self.is_obfuscated_u16(id))
+                                .collect::<Vec<_>>(),
+                        )
+                    },
+                );
+                sweeper.rotate();
+                random.next_layer();
+                sweeper.obfuscate_layer(
+                    15,
+                    &mut storage,
+                    &next_solid,
+                    &next_obfuscate,
+                    &preset_bits,
+                    &planes,
+                    &self.solid_global,
+                    &self.obfuscate_global,
+                    &mut random,
+                );
+            }
+
+            storage.flush();
+        }
+    }
+}
+
+fn resolve_blocks(names: &[String]) -> Vec<&'static Block> {
+    names
+        .iter()
+        .filter_map(|name| {
+            Block::from_name(name).or_else(|| {
+                warn!("Unknown anti-xray block '{name}', ignoring it");
+                None
+            })
+        })
+        .collect()
+}
+
+fn mark_states(block: &Block, obfuscate: &mut [bool]) {
+    for state in block.states {
+        if !state.is_air() {
+            obfuscate[state.id.as_u16() as usize] = true;
+        }
+    }
+}

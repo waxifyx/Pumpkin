@@ -319,6 +319,8 @@ pub struct World {
     pub level_time: std::sync::Mutex<LevelTime>,
     /// The type of dimension the world is in.
     pub dimension: Dimension,
+    /// Client-side ore obfuscation for Java chunk packets, when enabled.
+    pub anti_xray: Option<crate::antixray::AntiXray>,
     pub sea_level: i32,
     pub min_y: i32,
     /// The world's weather, including rain and thunder levels.
@@ -465,6 +467,7 @@ impl World {
         dimension: Dimension,
         block_registry: Arc<BlockRegistry>,
         server: Weak<Server>,
+        anti_xray: Option<crate::antixray::AntiXray>,
     ) -> Self {
         // TODO
         let generation_settings = NoiseSettings::from_dimension(&dimension);
@@ -530,6 +533,7 @@ impl World {
             )),
             level_time: std::sync::Mutex::new(LevelTime::new()),
             dimension,
+            anti_xray,
             weather: std::sync::Mutex::new(Weather::new()),
             block_registry,
             sea_level: generation_settings.sea_level,
@@ -6321,6 +6325,10 @@ impl World {
     ) -> BlockStateId {
         if !flags.contains(BlockFlags::FORCE_STATE) && replaced_block_state_id == block_state_id {
             return block_state_id;
+        }
+
+        if let Some(anti_xray) = &self.anti_xray {
+            anti_xray.on_block_change(self, *position, replaced_block_state_id, block_state_id);
         }
 
         let old_block = Block::from_state_id(replaced_block_state_id);

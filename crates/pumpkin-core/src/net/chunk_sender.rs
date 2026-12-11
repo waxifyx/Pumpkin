@@ -6,6 +6,7 @@ use std::num::NonZero;
 use std::sync::{Arc, Weak};
 use tracing::warn;
 
+use crate::antixray::AntiXray;
 use crate::net::java::chunk_data::CChunkData;
 use pumpkin_data::packet::CURRENT_MC_VERSION;
 use pumpkin_protocol::codec::var_int::VarInt;
@@ -552,6 +553,48 @@ impl ChunkSender {
                 };
                 cache.insert(pos, encoded.clone());
                 Some(encoded)
+            })
+            .collect()
+    }
+
+    /// Encodes chunks for one player with anti-xray applied.
+    ///
+    /// The shared cache cannot be used here: its payloads are identical for every viewer,
+    /// while obfuscation is per player.
+    pub fn encode_batch_anti_xray(
+        batch: &PreparedBatch,
+        anti_xray: &AntiXray,
+        level: &Level,
+    ) -> Vec<EncodedChunk> {
+        batch
+            .chunks
+            .par_iter()
+            .filter_map(|candidate| {
+                let chunk = &candidate.chunk;
+                let mut chunk_buf = Vec::with_capacity(32 * 1024);
+                if chunk_buf
+                    .write_var_int(&VarInt(CChunkData::to_id(CURRENT_MC_VERSION)))
+                    .is_err()
+                {
+                    return None;
+                }
+                if CChunkData(chunk)
+                    .write_packet_data_with_anti_xray(
+                        &mut chunk_buf,
+                        &CURRENT_MC_VERSION,
+                        anti_xray,
+                        level,
+                    )
+                    .is_err()
+                {
+                    return None;
+                }
+
+                Some(EncodedChunk {
+                    position: candidate.position,
+                    payload: Bytes::from(chunk_buf),
+                    chunk_ref: Arc::downgrade(chunk),
+                })
             })
             .collect()
     }

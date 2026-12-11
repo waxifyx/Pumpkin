@@ -398,8 +398,19 @@ impl JavaClient {
             .map(|chunk| Vector2::new(chunk.x, chunk.z))
             .collect();
 
+        let world = player.world();
+        let modify = world
+            .anti_xray
+            .as_ref()
+            .is_some_and(|anti_xray| anti_xray.should_modify(&server, player));
+
         let (tx, rx) = oneshot::channel();
         server.compute_pool.spawn(move || {
+            let anti_xray = if modify {
+                world.anti_xray.as_ref()
+            } else {
+                None
+            };
             let mut serialized = Vec::with_capacity(valid_chunks.len());
             for chunk in valid_chunks {
                 let pos = Vector2::new(chunk.x, chunk.z);
@@ -410,9 +421,16 @@ impl JavaClient {
                     serialized.push((pos, None));
                     continue;
                 }
-                if let Err(err) =
-                    CChunkData(&chunk).write_packet_data(&mut buf, &CURRENT_MC_VERSION)
-                {
+                let encoded = match anti_xray {
+                    Some(anti_xray) => CChunkData(&chunk).write_packet_data_with_anti_xray(
+                        &mut buf,
+                        &CURRENT_MC_VERSION,
+                        anti_xray,
+                        &world.level,
+                    ),
+                    None => CChunkData(&chunk).write_packet_data(&mut buf, &CURRENT_MC_VERSION),
+                };
+                if let Err(err) = encoded {
                     error!("Failed to write chunk data: {err:?}");
                     serialized.push((pos, None));
                     continue;

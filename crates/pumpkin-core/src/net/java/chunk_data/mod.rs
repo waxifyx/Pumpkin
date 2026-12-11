@@ -30,6 +30,17 @@ impl<'a> CChunkData<'a> {
     pub const fn new(chunk: &'a ChunkData) -> Self {
         Self(chunk)
     }
+
+    /// Serializes the chunk while obfuscating hidden blocks for one player.
+    pub fn write_packet_data_with_anti_xray(
+        &self,
+        write: impl Write,
+        version: &JavaMinecraftVersion,
+        anti_xray: &crate::antixray::AntiXray,
+        level: &pumpkin_world::level::Level,
+    ) -> Result<(), WritingError> {
+        v1_18::write_chunk_data_with_anti_xray(self.0, write, version, Some((anti_xray, level)))
+    }
 }
 
 impl ClientPacket for CChunkData<'_> {
