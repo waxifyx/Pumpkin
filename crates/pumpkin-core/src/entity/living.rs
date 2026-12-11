@@ -35,6 +35,7 @@ use crate::entity::mob::neutral::find_by_uuid;
 use crate::entity::player::statistics::{CustomStatistic, StatisticCategory};
 use crate::server::Server;
 use crate::world::loot::LootContextParameters;
+use crate::world::{TargetDamageRequest, World};
 use crossbeam::atomic::AtomicCell;
 use pumpkin_data::AttributeModifierSlot;
 use pumpkin_data::attributes::Attributes;
@@ -4226,6 +4227,23 @@ impl LivingEntity {
         damage
     }
 
+    /// The player the hit is attributed to, following a projectile owner when the direct
+    /// source or cause is not one.
+    fn attacking_player(
+        world: &World,
+        source: Option<&dyn EntityBase>,
+        cause: Option<&dyn EntityBase>,
+    ) -> Option<Uuid> {
+        if let Some(player) = cause.or(source).and_then(EntityBase::get_player) {
+            return Some(player.gameprofile.id);
+        }
+        source
+            .or(cause)
+            .and_then(EntityBase::get_projectile_owner)
+            .and_then(|owner| owner.get_player(world))
+            .map(|player| player.gameprofile.id)
+    }
+
     #[allow(clippy::too_many_lines)]
     pub fn damage_with_context(
         &self,
@@ -4317,6 +4335,21 @@ impl LivingEntity {
         }
 
         let world = self.entity.world.load();
+
+        // A registered target decides the hit instead of the native target path.
+        if self.entity.entity_type != &EntityType::PLAYER
+            && let Some(admission) = world.damage_target_admission(self.entity.entity_id)
+        {
+            return admission.admit_damage(TargetDamageRequest {
+                world_name: world.get_world_name(),
+                dimension: world.dimension.minecraft_name,
+                target_id: self.entity.entity_id,
+                attacker: Self::attacking_player(&world, source, cause),
+                amount,
+                damage_type,
+            });
+        }
+
         let is_fire_damage = damage_type.has_tag(&tag::DamageType::MINECRAFT_IS_FIRE);
 
         // Fire damage can be prevented by either game rules or fire resistance

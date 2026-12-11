@@ -41,6 +41,7 @@ mod protected_regions;
 pub mod raid;
 pub mod random_sequences;
 pub mod stopwatches;
+mod target_damage_admission;
 pub mod time;
 pub mod village_siege;
 pub mod wandering_trader_spawner;
@@ -196,6 +197,10 @@ pub use environment::EnvironmentAttributes;
 pub(crate) use protected_regions::BreakPermit;
 pub use protected_regions::{ProtectedRegion, ProtectedRegionId, ProtectedRegionRegistrationError};
 pub use pumpkin_data::environment_attribute::{Activity, MoonPhase};
+pub use target_damage_admission::{
+    TargetDamageAdmission, TargetDamageAdmissionHandle, TargetDamageLease, TargetDamageOwnerId,
+    TargetDamageRegistrationError, TargetDamageRegistrationId, TargetDamageRequest,
+};
 
 use crate::plugin::api::events::{Cancellable, Payload};
 use crate::world::natural_spawner::{SpawnState, spawn_for_chunk};
@@ -357,6 +362,8 @@ pub struct World {
     pub custom_block_entity_data: DashMap<BlockPos, NbtCompound>,
     /// Volumes in this world whose blocks ordinary breaks must not remove.
     protected_regions: protected_regions::ProtectedRegions,
+    /// Living non-player targets whose damage a plugin runtime decides.
+    target_damage_admissions: target_damage_admission::TargetDamageAdmissions,
     pub(crate) encoded_chunk_cache: DashMap<Vector2<i32>, crate::net::chunk_sender::EncodedChunk>,
     /// Entity tracker responsible for tracking entity visibility and sending delta/status packets to watchers.
     pub entity_tracker: entity_tracker::EntityTracker,
@@ -552,6 +559,7 @@ impl World {
             custom_data: std::sync::Mutex::new(custom_data),
             custom_block_entity_data: DashMap::new(),
             protected_regions: protected_regions::ProtectedRegions::default(),
+            target_damage_admissions: target_damage_admission::TargetDamageAdmissions::default(),
             encoded_chunk_cache: DashMap::new(),
             entity_tracker: entity_tracker::EntityTracker::new(),
         }
@@ -842,6 +850,51 @@ impl World {
     /// registration covering the position fail until the permit is released.
     pub(crate) fn acquire_break_permit(&self, position: &BlockPos) -> Option<BreakPermit<'_>> {
         self.protected_regions.authorize_break(position)
+    }
+
+    /// Registers `admission` as the decision maker for hits aimed at `target_id`.
+    ///
+    /// `target_id` is the runtime entity id of a living non-player entity in this world.
+    /// Registration is in memory only and scoped to this world. Another plugin runtime
+    /// cannot replace an existing registration; the same owner can, and its older lease
+    /// then no longer removes the replacement. Dropping the returned lease unregisters it.
+    ///
+    /// A registered target's admission decides the hit: a refused hit returns `false`, and
+    /// an admitted hit returns `true` without the native target damage path.
+    pub fn register_damage_target(
+        self: &Arc<Self>,
+        owner: TargetDamageOwnerId,
+        target_id: i32,
+        admission: Arc<dyn TargetDamageAdmission>,
+    ) -> Result<TargetDamageLease, TargetDamageRegistrationError> {
+        self.target_damage_admissions
+            .register(self, owner, target_id, admission)
+    }
+
+    /// Returns a handle for the admission registered for `target_id`, if any.
+    ///
+    /// The handle refuses the hit when the registration was removed after this lookup but
+    /// before its callback started. It does not wait for calls already running.
+    #[must_use]
+    pub fn damage_target_admission(&self, target_id: i32) -> Option<TargetDamageAdmissionHandle> {
+        self.target_damage_admissions.get(target_id)
+    }
+
+    /// Removes a target admission by registration id. Returns whether it existed.
+    #[must_use]
+    pub fn unregister_damage_target(&self, id: TargetDamageRegistrationId) -> bool {
+        self.target_damage_admissions.unregister(id)
+    }
+
+    /// Removes every target admission owned by `owner`. Returns how many were removed.
+    pub fn unregister_damage_targets(&self, owner: TargetDamageOwnerId) -> usize {
+        self.target_damage_admissions.unregister_owned(owner)
+    }
+
+    /// Returns whether any target admission is registered in this world.
+    #[must_use]
+    pub(crate) fn has_damage_target_admissions(&self) -> bool {
+        !self.target_damage_admissions.is_empty()
     }
 
     pub async fn shutdown(&self) {
@@ -1975,6 +2028,8 @@ impl World {
         // parallel.
         let islands_config = &server.advanced_config.world.entity_islands;
         let plan_islands = !needs_ordered_entity_ticks
+            // A registered target can run an owner callback from any entity tick.
+            && !self.has_damage_target_admissions()
             && !entity_islands::plugins_observe_entity_ticks(server)
             && self
                 .island_schedule
