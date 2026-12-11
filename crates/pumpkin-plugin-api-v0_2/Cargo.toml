@@ -4,6 +4,12 @@ version.workspace = true
 edition.workspace = true
 license = "MIT OR Apache-2.0"
 
+[features]
+# Adds the optional damage-admission export to the generated guest world.
+# The v0.2 host detects it only for Wasm guests in this increment; native guests
+# stay on the canonical world.
+damage-admission = []
+
 [dependencies]
 wit-bindgen = { workspace = true, features = ["async"] }
 

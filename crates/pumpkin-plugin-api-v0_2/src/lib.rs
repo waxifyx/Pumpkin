@@ -23,6 +23,10 @@ use std::sync::{Arc, OnceLock};
 pub use registry::LocalBoxFuture;
 
 pub mod block;
+pub mod core_slime;
+#[cfg(feature = "damage-admission")]
+pub mod damage_admission;
+pub mod damage_target;
 pub mod datapack;
 pub mod enchantment;
 mod ext;
@@ -56,9 +60,22 @@ pub mod worldgen;
     missing_docs
 )]
 pub mod wit {
+    #[cfg(not(feature = "damage-admission"))]
     wit_bindgen::generate!({
         path: "../pumpkin-plugin-wit/v0.2",
         world: "plugin",
+        pub_export_macro: true,
+        chainable_methods: [
+            "pumpkin:plugin/command@0.2.0#command",
+            "pumpkin:plugin/command@0.2.0#command-node",
+            "pumpkin:plugin/text@0.2.0#text-component"
+        ]
+    });
+
+    #[cfg(feature = "damage-admission")]
+    wit_bindgen::generate!({
+        path: "../pumpkin-plugin-wit/v0.2",
+        world: "plugin-with-damage-admission",
         pub_export_macro: true,
         chainable_methods: [
             "pumpkin:plugin/command@0.2.0#command",
@@ -240,6 +257,17 @@ pub trait Plugin: Send + Sync + 'static {
     ) -> Result<IpcMessage, String> {
         Err("this plugin cannot receive messages".to_string())
     }
+
+    /// Decides a hit aimed at a registered living non-player target. Only the
+    /// `damage-admission` feature exports this callback.
+    ///
+    /// This runs after the host's damage events and before its native target
+    /// armor, cooldown, and effects. The request amount is the value after the
+    /// damage events edited it. Return `false` to refuse the hit, like a cancelled
+    /// damage event. Return `true` to report success while skipping the native
+    /// target effects; caller-side success effects still run.
+    #[cfg(feature = "damage-admission")]
+    async fn admit_damage(&self, request: damage_admission::DamageRequest) -> bool;
 }
 
 trait ErasedPlugin: Send + Sync {
@@ -251,6 +279,8 @@ trait ErasedPlugin: Send + Sync {
         sender: PluginId,
         message: IpcMessage,
     ) -> LocalBoxFuture<'_, Result<IpcMessage, String>>;
+    #[cfg(feature = "damage-admission")]
+    fn admit_damage(&self, request: damage_admission::DamageRequest) -> LocalBoxFuture<'_, bool>;
 }
 
 impl<P: Plugin> ErasedPlugin for P {
@@ -272,6 +302,11 @@ impl<P: Plugin> ErasedPlugin for P {
         message: IpcMessage,
     ) -> LocalBoxFuture<'_, Result<IpcMessage, String>> {
         Box::pin(Plugin::handle_ipc_message(self, sender, message))
+    }
+
+    #[cfg(feature = "damage-admission")]
+    fn admit_damage(&self, request: damage_admission::DamageRequest) -> LocalBoxFuture<'_, bool> {
+        Box::pin(Plugin::admit_damage(self, request))
     }
 }
 
@@ -365,6 +400,27 @@ pub mod runtime {
         plugin().handle_ipc_message(sender, message).await
     }
 
+    #[cfg(feature = "damage-admission")]
+    pub async fn admit_damage(
+        world_name: String,
+        dimension: String,
+        target_id: i32,
+        attacker: Option<crate::damage_admission::Uuid>,
+        damage: f32,
+        damage_type: crate::damage_admission::DamageType,
+    ) -> bool {
+        plugin()
+            .admit_damage(crate::damage_admission::DamageRequest {
+                world_name,
+                dimension,
+                target_id,
+                attacker,
+                damage,
+                damage_type,
+            })
+            .await
+    }
+
     pub async fn handle_ai_goal_can_start(goal_id: u32, server: Server, entity: Entity) -> bool {
         ai::can_start(goal_id, server, entity).await
     }
@@ -443,6 +499,41 @@ pub mod native_wit_rt {
             });
         }
     }
+}
+
+#[cfg(feature = "damage-admission")]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __pumpkin_damage_admission_guest {
+    ($component:ty) => {
+        impl $crate::wit::exports::pumpkin::plugin::damage_admission::Guest for $component {
+            async fn admit_damage(
+                world_name: ::std::string::String,
+                dimension: ::std::string::String,
+                target_id: i32,
+                attacker: ::core::option::Option<$crate::wit::pumpkin::plugin::uuid::Uuid>,
+                damage: f32,
+                damage_type: $crate::wit::pumpkin::plugin::damage_types::DamageType,
+            ) -> bool {
+                $crate::runtime::admit_damage(
+                    world_name,
+                    dimension,
+                    target_id,
+                    attacker,
+                    damage,
+                    damage_type,
+                )
+                .await
+            }
+        }
+    };
+}
+
+#[cfg(not(feature = "damage-admission"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __pumpkin_damage_admission_guest {
+    ($component:ty) => {};
 }
 
 /// Registers a type as the plugin and exports the v0.2 world from the final component
@@ -571,6 +662,8 @@ macro_rules! register_plugin {
                     $crate::runtime::handle_generate_phase(generator_id, phase, chunk).await;
                 }
             }
+
+            $crate::__pumpkin_damage_admission_guest!(PumpkinPluginComponent);
 
             impl $crate::wit::exports::pumpkin::plugin::metadata::Guest for PumpkinPluginComponent {
                 fn get_metadata() -> $crate::wit::exports::pumpkin::plugin::metadata::PluginMetadata
