@@ -3390,6 +3390,73 @@ impl pumpkin::plugin::player::HostPlayerWithStore<PluginHostState> for HasSelf<P
     }
 }
 
+/// Serializes a v0.1 `ClientboundPacket::CWaypoint` with the existing
+/// protocol `CWaypoint` encoder.
+///
+/// The generated `serialize_java_packet` has no arm for this packet because
+/// the packet-mapping generator cannot express its nested helper types, and
+/// v0.1 mapping generation has been removed, so this hand-written fallback
+/// covers only `CWaypoint` and returns `None` for everything else.
+fn serialize_waypoint_packet(
+    packet: &pumpkin::plugin::java_packets::ClientboundPacket,
+    version: JavaMinecraftVersion,
+) -> Option<bytes::Bytes> {
+    use pumpkin::plugin::java_packets::{
+        WaypointOperation as WitOperation, WaypointTarget as WitTarget,
+    };
+    use pumpkin_protocol::java::client::play::{
+        CWaypoint as ProtocolWaypoint, TrackedWaypoint, WaypointIcon, WaypointOperation,
+        WaypointTarget,
+    };
+
+    let data = match packet {
+        pumpkin::plugin::java_packets::ClientboundPacket::CWaypoint(data) => data,
+        _ => return None,
+    };
+
+    let operation = match data.operation {
+        WitOperation::Track => WaypointOperation::Track,
+        WitOperation::Untrack => WaypointOperation::Untrack,
+        WitOperation::Update => WaypointOperation::Update,
+    };
+    let identifier =
+        uuid::Uuid::from_u64_pair(data.waypoint.identifier.high, data.waypoint.identifier.low);
+    let icon = data.waypoint.icon.as_ref().map(|icon| WaypointIcon {
+        style: icon.style.as_deref(),
+        color: icon.color,
+    });
+    let target = match &data.waypoint.target {
+        WitTarget::Position(pos) => WaypointTarget::Position(
+            pumpkin_util::math::position::BlockPos::new(pos.0, pos.1, pos.2),
+        ),
+        WitTarget::Chunk(chunk) => WaypointTarget::Chunk {
+            x: chunk.x,
+            z: chunk.z,
+        },
+        WitTarget::Azimuth(angle) => WaypointTarget::Azimuth(*angle),
+        WitTarget::Empty => WaypointTarget::Empty,
+    };
+    let waypoint = TrackedWaypoint {
+        identifier,
+        icon,
+        target,
+    };
+    let protocol_packet = ProtocolWaypoint {
+        operation,
+        waypoint,
+    };
+    let mut buf = Vec::new();
+    if let Err(error) = pumpkin_core::net::java::JavaClient::write_packet_for_version(
+        &protocol_packet,
+        version,
+        &mut buf,
+    ) {
+        tracing::warn!(?error, "Could not encode plugin waypoint packet");
+        return None;
+    }
+    Some(buf.into())
+}
+
 impl pumpkin::plugin::player::HostJavaPlayer for PluginHostState {
     fn get_version(
         &mut self,
@@ -3490,7 +3557,9 @@ impl pumpkin::plugin::player::HostJavaPlayer for PluginHostState {
         if let Some(bytes) = crate::generated_packets::serialize_java_packet(
             &packet,
             pumpkin_data::packet::CURRENT_MC_VERSION,
-        ) {
+        )
+        .or_else(|| serialize_waypoint_packet(&packet, pumpkin_data::packet::CURRENT_MC_VERSION))
+        {
             client.try_enqueue_packet_data(bytes);
         }
         Ok(())
