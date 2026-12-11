@@ -937,7 +937,10 @@ impl World {
         let mut groups: FxHashMap<Vector2<i32>, Vec<NbtCompound>> = FxHashMap::default();
         for entity in entities {
             let base_entity = entity.get_entity();
-            if base_entity.is_removed() || is_saved_as_passenger(entity.as_ref()) {
+            if base_entity.is_removed()
+                || is_saved_as_passenger(entity.as_ref())
+                || is_core_slime(entity.as_ref())
+            {
                 continue;
             }
             let mut nbt = NbtCompound::new();
@@ -2007,7 +2010,9 @@ impl World {
             .collect();
 
         let despawns_in_peaceful = |entity: &dyn EntityBase| {
-            !entity.get_entity().entity_type.allowed_in_peaceful && entity.get_mob().is_some()
+            !entity.get_entity().entity_type.allowed_in_peaceful
+                && entity.get_mob().is_some()
+                && !is_core_slime(entity)
         };
         let needs_ordered_entity_ticks = {
             let info = self.level_info.load();
@@ -9121,6 +9126,15 @@ fn saving_vehicle(entity: &dyn EntityBase) -> Option<Arc<dyn EntityBase>> {
 
 fn is_saved_as_passenger(entity: &dyn EntityBase) -> bool {
     saving_vehicle(entity).is_some()
+}
+
+/// Core slimes are disposable live-only hitboxes: never written to chunk data and not
+/// removed by a Peaceful difficulty sweep.
+fn is_core_slime(entity: &dyn EntityBase) -> bool {
+    entity
+        .cast_any()
+        .downcast_ref::<crate::entity::mob::slime::SlimeEntity>()
+        .is_some_and(crate::entity::mob::slime::SlimeEntity::is_core)
 }
 
 fn saved_chunk_pos(entity: &dyn EntityBase) -> Vector2<i32> {

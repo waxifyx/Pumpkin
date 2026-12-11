@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use bytes::BufMut;
 use crossbeam::atomic::AtomicCell;
 use dashmap::DashMap;
+use pumpkin_data::attributes::Attributes;
 use pumpkin_data::entity::EntityType;
 use pumpkin_data::packet::CURRENT_MC_VERSION;
 use pumpkin_protocol::bedrock::client::CSetActorMotion;
@@ -22,8 +23,8 @@ use pumpkin_protocol::codec::var_long::VarLong;
 use pumpkin_protocol::codec::var_ulong::VarULong;
 use pumpkin_protocol::java::client::play::{
     CEntityPositionSync, CEntityVelocity, CHeadRot, CMoveMinecartAlongTrack, CRemoveEntities,
-    CSetEntityMetadata, CSetEquipment, CSetPassengers, CUpdateEntityPos, CUpdateEntityPosRot,
-    CUpdateEntityRot, Metadata, MinecartStep,
+    CSetEntityMetadata, CSetEquipment, CSetPassengers, CUpdateAttributes, CUpdateEntityPos,
+    CUpdateEntityPosRot, CUpdateEntityRot, Metadata, MinecartStep, Property,
 };
 use pumpkin_protocol::{BClientPacket, ClientPacket};
 use pumpkin_util::GameMode;
@@ -633,9 +634,40 @@ impl TrackedEntity {
         }
     }
 
+    /// Core slimes carry their hitbox size in the scale attribute. Vanilla pairs a
+    /// living entity with its attributes, so send scale to each Java client here.
+    fn send_core_scale_to(&self, player: &Arc<Player>) {
+        let Some(slime) = self
+            .entity
+            .cast_any()
+            .downcast_ref::<crate::entity::mob::slime::SlimeEntity>()
+        else {
+            return;
+        };
+        if !slime.is_core() {
+            return;
+        }
+        let ClientPlatform::Java(client) = player.client.as_ref() else {
+            return;
+        };
+        let Some(living) = self.entity.get_living_entity() else {
+            return;
+        };
+        let property = Property::new(
+            VarInt(i32::from(Attributes::SCALE.id)),
+            living.get_attribute_base(&Attributes::SCALE),
+            Vec::new(),
+        );
+        let packet = CUpdateAttributes::new(self.entity_id.into(), vec![property]);
+        if let Ok(data) = client.serialize_packet(&packet) {
+            client.try_enqueue_packet(data);
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     pub fn add_pairing(&self, player: &Arc<Player>) {
         player.client.try_enqueue_spawn_packet(&self.entity);
+        self.send_core_scale_to(player);
         player.try_restore_vehicle(&self.entity);
 
         if let Some(target_player) = self.entity.get_player() {

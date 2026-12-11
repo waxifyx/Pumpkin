@@ -2,8 +2,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 use pumpkin_data::attributes::Attributes;
+use pumpkin_data::damage::DamageType;
 use pumpkin_data::entity::EntityType;
 use pumpkin_data::sound::Sound;
+use pumpkin_data::tag::{self, Taggable};
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_util::Difficulty;
 use pumpkin_util::math::boundingbox::EntityDimensions;
@@ -26,10 +28,15 @@ use crate::entity::{
         spawn::EntitySpawnReason,
     },
 };
+use crate::world::World;
 use pumpkin_util::random::RandomImpl;
 use rand::RngExt;
 
 const PASSENGER_SINK_PER_SIZE: f64 = 0.015_625;
+const CORE_LOGICAL_SIZE: i32 = 1;
+
+/// Empty space this primitive adds outside every face of a core hitbox, in blocks.
+pub const CORE_FACE_CLEARANCE: f32 = 0.01;
 
 const SLIME_HUNTS: &[Hunt] = &[
     Hunt::new(1, TargetMatch::Type(&EntityType::PLAYER), true)
@@ -37,21 +44,39 @@ const SLIME_HUNTS: &[Hunt] = &[
     Hunt::new(3, TargetMatch::Type(&EntityType::IRON_GOLEM), true),
 ];
 
+/// Damage core hitboxes accept through the normal living-entity damage pipeline:
+/// player melee, mob melee, and projectiles. Everything else is refused before health
+/// is touched. Refusing only skips the damage application, not the caller's own effects
+/// such as fall distance, fire ticks or block collision callbacks.
+fn accepts_core_damage(damage_type: DamageType) -> bool {
+    damage_type.has_tag(&tag::DamageType::MINECRAFT_IS_PLAYER_ATTACK)
+        || damage_type.has_tag(&tag::DamageType::MINECRAFT_IS_PROJECTILE)
+        || damage_type == DamageType::MOB_ATTACK
+        || damage_type == DamageType::MOB_ATTACK_NO_AGGRO
+        || damage_type == DamageType::STING
+        || damage_type == DamageType::SPIT
+        || damage_type == DamageType::FIREWORKS
+}
+
 pub struct SlimeEntity {
     entity: Arc<MobEntity>,
     cube: CubeMobData,
     has_split: AtomicBool,
+    core: bool,
 }
 
 impl SlimeEntity {
-    pub fn new(entity: Entity) -> Arc<Self> {
-        let mob_entity = MobEntity::new(entity);
-        let slime = Self {
-            entity: Arc::new(mob_entity),
+    fn construct(entity: Entity, core: bool) -> Arc<Self> {
+        Arc::new(Self {
+            entity: Arc::new(MobEntity::new(entity)),
             cube: CubeMobData::default(),
             has_split: AtomicBool::new(false),
-        };
-        let mob_arc = Arc::new(slime);
+            core,
+        })
+    }
+
+    pub fn new(entity: Entity) -> Arc<Self> {
+        let mob_arc = Self::construct(entity, false);
         let weak = {
             let cube: Arc<dyn CubeMob> = mob_arc.clone();
             Arc::downgrade(&cube)
@@ -79,6 +104,98 @@ impl SlimeEntity {
         mob_arc.randomize_size();
 
         mob_arc
+    }
+
+    /// Full edge length of a cubic core hitbox for a core of `core_edge`, with
+    /// [`CORE_FACE_CLEARANCE`] outside every face.
+    #[must_use]
+    pub const fn core_hitbox_width(core_edge: f32) -> f32 {
+        core_edge + 2.0 * CORE_FACE_CLEARANCE
+    }
+
+    /// Builds an inert, invisible core slime whose cubic hitbox is centered on `center`.
+    ///
+    /// `width` is the full edge length of the hitbox on all three axes, not the slime's
+    /// logical size, which stays pinned to 1. The scale attribute carries the size
+    /// (`width / 0.52`), so the hitbox is `width` wide and tall and `get_size()` returns 1.
+    /// Returns `None` when `width` is not finite or falls outside the scale attribute's
+    /// range (`0.0325..=8.32`). The entity is not spawned; call [`Self::spawn_core`].
+    pub fn new_core_at_center(
+        world: Arc<World>,
+        center: Vector3<f64>,
+        width: f32,
+    ) -> Option<Arc<Self>> {
+        let (scale, width) = Self::core_scale(width)?;
+        Some(Self::new_core(
+            world,
+            Vector3::new(center.x, center.y - f64::from(width) / 2.0, center.z),
+            scale,
+        ))
+    }
+
+    /// Builds an inert, invisible core slime whose cubic hitbox bottom-center is `bottom`.
+    ///
+    /// `width` has the same contract as [`Self::new_core_at_center`].
+    pub fn new_core_at_bottom(
+        world: Arc<World>,
+        bottom: Vector3<f64>,
+        width: f32,
+    ) -> Option<Arc<Self>> {
+        let (scale, _) = Self::core_scale(width)?;
+        Some(Self::new_core(world, bottom, scale))
+    }
+
+    /// Returns the scale and the resulting hitbox width, or `None` outside the
+    /// scale attribute's bounds.
+    fn core_scale(width: f32) -> Option<(f32, f32)> {
+        if !width.is_finite() {
+            return None;
+        }
+        let base_width = EntityType::SLIME.dimension[0];
+        let scale = width / base_width;
+        let min = Attributes::SCALE.min_value as f32;
+        let max = Attributes::SCALE.max_value as f32;
+        (min..=max)
+            .contains(&scale)
+            .then_some((scale, base_width * scale))
+    }
+
+    fn new_core(world: Arc<World>, bottom: Vector3<f64>, scale: f32) -> Arc<Self> {
+        let entity = Entity::new(world, bottom, &EntityType::SLIME);
+        let slime = Self::construct(entity, true);
+        slime.set_size(CORE_LOGICAL_SIZE, true);
+        slime
+            .entity
+            .living_entity
+            .set_attribute_base(&Attributes::SCALE, f64::from(scale));
+        slime.entity.living_entity.entity.scale.store(scale);
+        slime.entity.living_entity.entity.refresh_dimensions();
+        slime.entity.set_no_ai(true);
+        slime.entity.set_persistence_required();
+        slime.entity.living_entity.entity.set_invisible(true);
+        slime.entity.living_entity.entity.set_silent(true);
+        slime
+    }
+
+    /// Adds this core slime to its stored world as a live, unsaved hitbox.
+    ///
+    /// `spawn_entity_non_save` skips only the immediate chunk write; the save path also
+    /// skips core slimes, which is what keeps them out of chunk data. This runs the data
+    /// tracker setup that `spawn_entity_non_save` omits. The core is marked
+    /// persistence-required, and the world tick exempts it from a Peaceful sweep. Java
+    /// scale sync happens when the entity tracker pairs a client, so the spawn does not
+    /// need to broadcast it.
+    pub fn spawn_core(self: &Arc<Self>) {
+        let world = self.entity.living_entity.entity.world.load_full();
+        let entity: Arc<dyn EntityBase> = self.clone();
+        entity.init_data_tracker();
+        world.spawn_entity_non_save(entity);
+    }
+
+    /// Whether this is a disposable core hitbox rather than an ordinary slime.
+    #[must_use]
+    pub const fn is_core(&self) -> bool {
+        self.core
     }
 
     pub fn randomize_size(&self) {
@@ -267,7 +384,16 @@ impl Mob for SlimeEntity {
     }
 
     fn xp_reward(&self) -> u32 {
-        u32::try_from(self.get_size()).unwrap_or(0)
+        if self.core {
+            0
+        } else {
+            u32::try_from(self.get_size()).unwrap_or(0)
+        }
+    }
+
+    fn should_drop_loot(&self) -> bool {
+        // Slimes are not monster-class, so the default gate is the living-entity one.
+        !self.core && self.entity.living_entity.should_drop_loot()
     }
 
     fn as_custom_sound(&self) -> Option<&dyn crate::entity::custom_sound::CustomSound> {
@@ -310,24 +436,62 @@ impl Mob for SlimeEntity {
     }
 
     fn mob_metadata(&self) -> Option<crate::entity::mob::MobMetadata> {
-        Some(crate::entity::mob::MobMetadata::new().slime_size(self.get_size()))
+        let metadata = crate::entity::mob::MobMetadata::new().slime_size(self.get_size());
+        Some(if self.core {
+            metadata.no_ai(true)
+        } else {
+            metadata
+        })
     }
 
     fn mob_tick(&self, _caller: &dyn EntityBase) {
-        crate::entity::mob::cube_mob::tick_cube_mob(self);
+        // Core hitboxes are embedded in their structure and never move, so skip the
+        // squish/jump sound tick that would otherwise bypass the silent flag.
+        if !self.core {
+            crate::entity::mob::cube_mob::tick_cube_mob(self);
+        }
+    }
+
+    fn mob_hurt_server(
+        &self,
+        _amount: f32,
+        damage_type: DamageType,
+        _position: Option<Vector3<f64>>,
+        _source: Option<&dyn EntityBase>,
+        _cause: Option<&dyn EntityBase>,
+    ) -> Option<bool> {
+        // The hitbox overlaps the solid core blocks, so suffocation would destroy it
+        // immediately. Refuse every non-attack type; accepted hits still run through
+        // LivingEntity::damage_with_context and its plugin events.
+        (self.core && !accepts_core_damage(damage_type)).then_some(false)
     }
 
     fn mob_receives_player_touch(&self) -> bool {
-        true
+        !self.core
     }
 
     fn mob_player_collision(&self, player: &Arc<crate::entity::player::Player>) {
-        if !self.is_tiny() {
+        if !self.core && !self.is_tiny() {
             self.deal_damage(player);
         }
     }
 
+    fn mob_is_pushable(&self) -> bool {
+        !self.core
+            && self
+                .get_mob_entity()
+                .living_entity
+                .can_be_pushed(Mob::on_climbable(self))
+    }
+
+    fn pushes_entities(&self) -> bool {
+        !self.core
+    }
+
     fn post_tick(&self) {
+        if self.core {
+            return;
+        }
         if self.entity.living_entity.dead.load(Ordering::Relaxed)
             && self.get_size() > 1
             && self
