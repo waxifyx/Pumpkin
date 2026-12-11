@@ -8,6 +8,7 @@ use pumpkin_core::plugin::PluginMetadata;
 use pumpkin_wasm_host_common::{
     concurrent_store::LegacySyncReentry, plugin::PluginInitError, state::PluginHostState,
 };
+use std::ops::Deref;
 use wasmtime::component::{HasSelf, InstancePre, Linker};
 use wasmtime::{Engine, Store};
 
@@ -19,6 +20,7 @@ pub mod boss_bar;
 pub mod commands;
 pub mod common;
 pub mod context;
+pub mod damage_admission;
 pub mod damage_attribution;
 pub mod datapack;
 pub mod display;
@@ -49,7 +51,32 @@ pub mod text;
 pub mod uuid;
 pub mod world;
 
-pub use crate::bindings::{Plugin, pumpkin};
+pub use crate::bindings::pumpkin;
+
+/// The canonical guest exports plus any optional exports the guest provided.
+///
+/// Dereferences to the generated canonical bindings so existing call sites keep
+/// using the generated `func_*` accessors unchanged.
+pub struct Plugin {
+    exports: bindings::Plugin,
+    damage_admission: Option<damage_admission::DamageAdmission>,
+}
+
+impl Plugin {
+    /// Returns the optional damage-admission export, when the guest opted in.
+    #[must_use]
+    pub const fn damage_admission(&self) -> Option<damage_admission::DamageAdmission> {
+        self.damage_admission
+    }
+}
+
+impl Deref for Plugin {
+    type Target = bindings::Plugin;
+
+    fn deref(&self) -> &Self::Target {
+        &self.exports
+    }
+}
 
 mod resource_with {
     use super::pumpkin::plugin;
@@ -367,7 +394,7 @@ impl pumpkin::plugin::potions::Host for PluginHostState {}
 impl pumpkin::plugin::entity_statuses::Host for PluginHostState {}
 
 pub fn add_to_linker(linker: &mut Linker<PluginHostState>) -> wasmtime::Result<()> {
-    Plugin::add_to_linker::<_, HasSelf<_>>(linker, |state: &mut PluginHostState| state)?;
+    bindings::Plugin::add_to_linker::<_, HasSelf<_>>(linker, |state: &mut PluginHostState| state)?;
     Ok(())
 }
 
@@ -384,10 +411,19 @@ pub async fn init_plugin(
 ) -> Result<(Plugin, Store<PluginHostState>, PluginMetadata), PluginInitError> {
     let mut store = Store::new(engine, PluginHostState::new());
     store.limiter(|state| &mut state.limits);
-    let plugin = legacy_sync_reentry
-        .scope_bootstrap(plugin_pre.instantiate_async(&mut store))
+    let instance = legacy_sync_reentry
+        .scope_bootstrap(plugin_pre.instance_pre().instantiate_async(&mut store))
         .await
         .map_err(PluginInitError::InstantiationFailed)?;
+
+    let exports = bindings::Plugin::new(&mut store, &instance)
+        .map_err(PluginInitError::InstantiationFailed)?;
+    let damage_admission = damage_admission::DamageAdmission::detect(&mut store, &instance)
+        .map_err(PluginInitError::InstantiationFailed)?;
+    let plugin = Plugin {
+        exports,
+        damage_admission,
+    };
 
     legacy_sync_reentry
         .scope_bootstrap(plugin.call_init_plugin(&mut store))

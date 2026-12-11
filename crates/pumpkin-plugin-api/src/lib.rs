@@ -79,6 +79,9 @@ use std::sync::OnceLock;
 pub mod block;
 /// Plugin command registration and handling utilities.
 pub mod commands;
+#[cfg(feature = "damage-admission")]
+/// Optional damage-admission export types.
+pub mod damage_admission;
 /// Datapack management and query utilities.
 pub mod datapack;
 /// Display and interaction entity utilities and builders.
@@ -202,10 +205,23 @@ pub mod logging;
 
 #[allow(clippy::too_many_arguments, missing_docs)]
 pub mod wit {
+    #[cfg(not(feature = "damage-admission"))]
     wit_bindgen::generate!({
         skip: ["init-plugin"],
         path: "../pumpkin-plugin-wit/v0.1",
         world: "plugin",
+        chainable_methods: [
+            "pumpkin:plugin/command@0.1.0#command",
+            "pumpkin:plugin/command@0.1.0#command-node",
+            "pumpkin:plugin/text@0.1.0#text-component"
+        ]
+    });
+
+    #[cfg(feature = "damage-admission")]
+    wit_bindgen::generate!({
+        skip: ["init-plugin"],
+        path: "../pumpkin-plugin-wit/v0.1",
+        world: "plugin-with-damage-admission",
         chainable_methods: [
             "pumpkin:plugin/command@0.1.0#command",
             "pumpkin:plugin/command@0.1.0#command-node",
@@ -430,6 +446,27 @@ impl wit::Guest for Component {
     }
 }
 
+#[cfg(feature = "damage-admission")]
+impl wit::exports::pumpkin::plugin::damage_admission::Guest for Component {
+    fn admit_damage(
+        world_name: String,
+        dimension: String,
+        target_id: i32,
+        attacker: Option<wit::pumpkin::plugin::uuid::Uuid>,
+        damage: f32,
+        damage_type: wit::pumpkin::plugin::damage_types::DamageType,
+    ) -> bool {
+        plugin().admit_damage(damage_admission::DamageRequest {
+            world_name,
+            dimension,
+            target_id,
+            attacker,
+            damage,
+            damage_type,
+        })
+    }
+}
+
 /// Convenience alias for `core::result::Result<T, String>` used throughout the plugin API.
 pub type Result<T, E = String> = core::result::Result<T, E>;
 
@@ -473,6 +510,14 @@ pub trait Plugin: Send + Sync {
     ) -> Result<wit::IpcMessage, String> {
         Err("This plugin cannot receive messages.".to_string())
     }
+
+    /// Decides whether the host may apply a hit to a registered synthetic core
+    /// target. Only the `damage-admission` feature exports this callback.
+    ///
+    /// This runs after the host's plugin vetoes and before its target-wide
+    /// native cooldown. Return `true` to admit the hit and `false` to deny it.
+    #[cfg(feature = "damage-admission")]
+    fn admit_damage(&self, _request: damage_admission::DamageRequest) -> bool;
 }
 
 #[doc(hidden)]
