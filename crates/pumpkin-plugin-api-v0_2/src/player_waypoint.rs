@@ -1,20 +1,32 @@
-//! Sending one Java tracked-waypoint packet with queue reporting.
+//! Java tracked-waypoint sends and host-owned waypoint leases.
 //!
-//! [`try_send_waypoint`] is the waypoint-specific send for guests that need to know whether the
-//! host queued the packet. [`crate::JavaPlayer::send_packet`] discards that result, so a dropped
-//! waypoint is indistinguishable from a queued one there. The call is async and must be awaited.
+//! [`try_send_waypoint`] is the stateless send for guests that already own a waypoint identity and
+//! want the normal translation and `PacketSentEvent` processing. [`track_waypoint`] is the opt-in
+//! lease path: the host assigns the identity, records it with the queued track packet, and returns
+//! a [`WaypointLease`] for updates and release. Lease packets bypass `PacketSentEvent`, so the
+//! host-assigned identity cannot be rewritten, cancelled, or injected by a packet handler. Use
+//! `try_send_waypoint` when a packet must be observed or processed by handlers.
 //!
-//! `true` means the host accepted the packet into that connection's outbound queue after its
-//! normal translation and `PacketSentEvent` processing. The accepted packet is the translated,
-//! event-processed form, so a handler may replace or cancel it; `true` does not mean the exact
-//! bytes encoded here were queued. It does not mean delivery either: the writer can still fail,
-//! and a connection close or process stop before the flush loses the bytes. There is no retry or
-//! acknowledgement. `false` means the packet was not queued, either because the player is not
-//! Java, encoding failed, a `PacketSentEvent` handler cancelled it, the connection is closed, or
-//! the outbound buffer is full.
+//! Acceptance is not delivery. In both paths, bytes can still be lost if the connection closes or
+//! the process stops before the writer flushes them; there is no retry or acknowledgement. A lease
+//! is not persisted and does not survive a reconnect.
 //!
-//! This sends exactly the supplied waypoint. It never tracks, updates, or removes a player
-//! waypoint on its own.
+//! The lease path currently targets current-version Java play connections only. Tracking returns
+//! an error for any other connection, and an existing lease refuses updates and release sends once
+//! that connection leaves the play state.
+//!
+//! Cancellation is not a prompt release in the retained case. Synthetic component tests show
+//! Wasmtime can retain the returned own resource when a guest call is cancelled before the handle
+//! is held. The exact production WIT handoff is not verified; if the resource is retained, cleanup
+//! waits for store teardown, and if it is not, normal resource drop performs cleanup. Dropping a
+//! handle the guest received and explicit `untrack` are the prompt paths. The host registry is
+//! bounded at 64 leases per connection, and at most 256 lease resources may be retained per
+//! plugin store, so repeated cancellation and reconnects cannot grow it without limit.
+//!
+//! Closing a connection does not clear records immediately and is not a barrier with the direct
+//! queue; a lease operation that passed the close check can still queue one packet.
 
-pub use crate::java_packets::CWaypoint;
-pub use crate::wit::pumpkin::plugin::player_waypoint::try_send_waypoint;
+pub use crate::java_packets::{CWaypoint, WaypointIcon, WaypointTarget};
+pub use crate::wit::pumpkin::plugin::player_waypoint::{
+    WaypointLease, track_waypoint, try_send_waypoint,
+};
