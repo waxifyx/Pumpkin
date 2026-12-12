@@ -1,0 +1,28 @@
+package pumpkin:plugin@0.2.0;
+
+/// Waypoint-specific delivery to one Java player.
+///
+/// `try-send-waypoint` sends one supplied tracked-waypoint packet and reports whether the host
+/// accepted it into that connection's outbound queue. It never tracks, updates, or removes a
+/// waypoint on its own.
+interface player-waypoint {
+    use player.{java-player};
+    use java-packets.{c-waypoint};
+
+    /// Enqueues one tracked-waypoint packet for `player`.
+    ///
+    /// Returns true only when the host accepted the packet into that connection's outbound queue
+    /// after its normal translation and `PacketSentEvent` processing. The accepted packet is the
+    /// host's translated, event-processed form, so true does not mean the exact bytes encoded here
+    /// were queued: the host may translate the packet for the connection, and a
+    /// `PacketSentEvent` handler may replace or cancel it.
+    ///
+    /// Returns false when the player is not a Java player, the packet cannot be encoded, a
+    /// `PacketSentEvent` handler cancels it, the connection is closed, or the outbound buffer is
+    /// full.
+    ///
+    /// Acceptance is not delivery. Bytes can still be lost if the connection closes or the process
+    /// stops before the writer flushes them; there is no retry or acknowledgement. Delivery is
+    /// best effort and no reliable transport is implied.
+    try-send-waypoint: async func(player: borrow<java-player>, waypoint: c-waypoint) -> bool;
+}
